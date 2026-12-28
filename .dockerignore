@@ -6,7 +6,6 @@
 !src
 !engines
 !tools
-!tests/fast-test.cpp
 !tune
 !docker/entrypoint.sh
 !docker/healthcheck.sh
