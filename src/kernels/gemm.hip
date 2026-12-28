@@ -2,6 +2,7 @@
 // formulas are ggml's dequantize_row_* (ggml-quants.c, MIT), one 32-weight sub-block a thread.
 #include "common.cuh"
 #include "gemm.h"
+#include "kv_tq4.cuh"
 #include <hip/hip_fp16.h>
 #include "device.h"
 #include "mv.h"
@@ -9,8 +10,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace g9 {
 
@@ -26,9 +29,12 @@ struct DqP {
     int64_t ldo;           // trans: fp16 values between k rows of out
 };
 
-static __device__ __forceinline__ uint32_t ld16(const uint8_t * p) { return (uint32_t) p[0] | (uint32_t) p[1] << 8; }
-static __device__ __forceinline__ uint32_t ld32(const uint8_t * p) { return ld16(p) | ld16(p + 2) << 16; }
-static __device__ __forceinline__ float ldh(const uint8_t * p) { __half_raw h; h.x = (uint16_t) ld16(p); return __half2float(__half(h)); }
+template <class Bytes>
+static __device__ __forceinline__ uint32_t ld16(Bytes p) { return (uint32_t) p[0] | (uint32_t) p[1] << 8; }
+template <class Bytes>
+static __device__ __forceinline__ uint32_t ld32(Bytes p) { return ld16(p) | ld16(p + 2) << 16; }
+template <class Bytes>
+static __device__ __forceinline__ float ldh(Bytes p) { __half_raw h; h.x = (uint16_t) ld16(p); return __half2float(__half(h)); }
 
 // byte offset of (row, superblock sb, word w) in a v4 matrix (repack.h v4_word_offset)
 static __device__ __forceinline__ size_t v4_off(const DqP & p, int64_t row, int64_t sb, int w) {
@@ -50,7 +56,17 @@ template <ggml_type T> struct DQ;
     static __device__ __forceinline__ void run(const uint8_t * b, int s, float * y); }; \
     __device__ __forceinline__ void DQ<T>::run(const uint8_t * b, int s, float * y)
 
-G9_DQ(GGML_TYPE_Q8_0, 32, 34) { const float d = ldh(b); for (int j = 0; j < 32; ++j) y[j] = (float) (int8_t) b[2 + j] * d; }
+// These decoders also accept a v4 byte reader so the fused path only
+// loads fields used by its sub-block, without a thread-local block copy.
+#define G9_DQ_BYTES(T, QK, BS) template <> struct DQ<T> { static constexpr int qk = QK, bs = BS; \
+    template <class Bytes, class Values> static __device__ __forceinline__ void run(Bytes b, int s, Values y); }; \
+    template <class Bytes, class Values> __device__ __forceinline__ void DQ<T>::run(Bytes b, int s, Values y)
+
+G9_DQ_BYTES(GGML_TYPE_Q8_0, 32, 34) {
+    const float d = ldh(b);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) y[j] = (float) (int8_t) b[2 + j] * d;
+}
 G9_DQ(GGML_TYPE_Q4_0, 32, 18) {
     const float d = ldh(b);
     for (int j = 0; j < 16; ++j) { y[j] = ((int) (b[2 + j] & 0xF) - 8) * d; y[j + 16] = ((int) (b[2 + j] >> 4) - 8) * d; }
@@ -77,12 +93,22 @@ G9_DQ(GGML_TYPE_IQ4_NL, 32, 18) {
     const float d = ldh(b);
     for (int j = 0; j < 16; ++j) { y[j] = d * kvalues_iq4nl[b[2 + j] & 0xF]; y[j + 16] = d * kvalues_iq4nl[b[2 + j] >> 4]; }
 }
-G9_DQ(GGML_TYPE_IQ4_XS, 256, 136) {
+G9_DQ_BYTES(GGML_TYPE_IQ4_XS, 256, 136) {
     const float d = ldh(b);
     const int ls = ((b[4 + s / 2] >> 4 * (s % 2)) & 0xF) | (((ld16(b + 2) >> 2 * s) & 3) << 4);
     const float dl = d * (ls - 32);
-    const uint8_t * q = b + 8 + 16 * s;
+    const auto q = b + 8 + 16 * s;
+#pragma unroll
     for (int j = 0; j < 16; ++j) { y[j] = dl * kvalues_iq4nl[q[j] & 0xF]; y[j + 16] = dl * kvalues_iq4nl[q[j] >> 4]; }
+}
+// Q2_0 (ggml-common.h QK2_0 = 64): one fp16 scale, then 16 packed bytes - 64 two-bit codes, so 18 B a block and two
+// 32-value sub-blocks. Codes 00, 01, 10, 11 give -d, 0, +d, +2d (ggml-quants.c dequantize_row_q2_0). A block spans two
+// sub-blocks, so a caller whose tile covers several blocks must hand over the BLOCK's first byte: see k_dqt's QK == 64
+// arm. b is that byte, s is the sub-block inside it (0 or 1) - the same contract every other body here has.
+G9_DQ(GGML_TYPE_Q2_0, 64, 18) {
+    const float d = ldh(b);
+    const uint8_t * q = b + 2 + 8 * s;
+    for (int j = 0; j < 32; ++j) y[j] = (float) ((int) ((q[j >> 2] >> (2 * (j & 3))) & 3) - 1) * d;
 }
 G9_DQ(GGML_TYPE_Q2_K, 256, 84) {
     const float d = ldh(b + 80), mn = ldh(b + 82);
@@ -112,15 +138,17 @@ G9_DQ(GGML_TYPE_Q3_K, 256, 110) {
         for (int l = 0; l < 16; ++l) y[16 * h + l] = dl * ((int8_t) ((q[l] >> sh) & 3) - ((hm[l] & m) ? 0 : 4));
     }
 }
-static __device__ __forceinline__ void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
+template <class Bytes>
+static __device__ __forceinline__ void scale_min_k4(int j, Bytes q, int & d, int & m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
     else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
 }
-G9_DQ(GGML_TYPE_Q4_K, 256, 144) {
+G9_DQ_BYTES(GGML_TYPE_Q4_K, 256, 144) {
     const float d = ldh(b), mn = ldh(b + 2);
     int sc, m; scale_min_k4(s, b + 4, sc, m);
     const float d1 = d * sc, m1 = mn * m;
-    const uint8_t * q = b + 16 + 32 * (s / 2);
+    const auto q = b + 16 + 32 * (s / 2);
+#pragma unroll
     for (int l = 0; l < 32; ++l) y[l] = d1 * ((s & 1) ? q[l] >> 4 : q[l] & 0xF) - m1;
 }
 G9_DQ(GGML_TYPE_Q5_K, 256, 176) {
@@ -130,55 +158,64 @@ G9_DQ(GGML_TYPE_Q5_K, 256, 176) {
     const uint8_t * q = b + 48 + 32 * (s / 2), * qh = b + 16;
     for (int l = 0; l < 32; ++l) y[l] = d1 * (((s & 1) ? q[l] >> 4 : q[l] & 0xF) + ((qh[l] >> s) & 1 ? 16 : 0)) - m1;
 }
-G9_DQ(GGML_TYPE_Q6_K, 256, 210) {
+G9_DQ_BYTES(GGML_TYPE_Q6_K, 256, 210) {
     const float d = ldh(b + 208);
     const int n = s / 4, k = s % 4;
-    const uint8_t * ql = b + 64 * n + (k & 1) * 32, * qh = b + 128 + 32 * n;
-    const int8_t * sc = (const int8_t *) (b + 192 + 8 * n);
+    const auto ql = b + 64 * n + (k & 1) * 32, qh = b + 128 + 32 * n;
+    const auto sc = b + 192 + 8 * n;
+#pragma unroll
     for (int l = 0; l < 32; ++l) {
         const int nib = k >= 2 ? ql[l] >> 4 : ql[l] & 0xF;
         const int q = (int8_t) ((nib | (((qh[l] >> (2 * k)) & 3) << 4))) - 32;
-        y[l] = d * sc[l / 16 + 2 * k] * q;
+        y[l] = d * (int8_t) sc[l / 16 + 2 * k] * q;
     }
 }
-G9_DQ(GGML_TYPE_IQ2_XXS, 256, 66) {
+G9_DQ_BYTES(GGML_TYPE_IQ2_XXS, 256, 66) {
     const float d = ldh(b);
     const uint32_t a0 = ld32(b + 2 + 8 * s), a1 = ld32(b + 6 + 8 * s);
     const float db = d * (0.5f + (a1 >> 28)) * 0.25f;
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint8_t * grid = (const uint8_t *) (iq2xxs_grid + ((a0 >> 8 * l) & 255));
         const uint8_t signs = ksigns_iq2xs[(a1 >> 7 * l) & 127];
+#pragma unroll
         for (int j = 0; j < 8; ++j) y[8 * l + j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
     }
 }
-G9_DQ(GGML_TYPE_IQ2_XS, 256, 74) {
+G9_DQ_BYTES(GGML_TYPE_IQ2_XS, 256, 74) {
     const float d = ldh(b);
     const float db[2] = {d * (0.5f + (b[66 + s] & 0xF)) * 0.25f, d * (0.5f + (b[66 + s] >> 4)) * 0.25f};
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint32_t q = ld16(b + 2 + 2 * (4 * s + l));
         const uint8_t * grid = (const uint8_t *) (iq2xs_grid + (q & 511));
         const uint8_t signs = ksigns_iq2xs[q >> 9];
+#pragma unroll
         for (int j = 0; j < 8; ++j) y[8 * l + j] = db[l / 2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
     }
 }
-G9_DQ(GGML_TYPE_IQ2_S, 256, 82) {
+G9_DQ_BYTES(GGML_TYPE_IQ2_S, 256, 82) {
     const float d = ldh(b);
     const float db[2] = {d * (0.5f + (b[74 + s] & 0xF)) * 0.25f, d * (0.5f + (b[74 + s] >> 4)) * 0.25f};
-    const uint8_t * qs = b + 2 + 4 * s, * sg = b + 34 + 4 * s;
+    const auto qs = b + 2 + 4 * s, sg = b + 34 + 4 * s;
     const uint32_t qh = b[66 + s];
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint8_t * grid = (const uint8_t *) (iq2s_grid + (qs[l] | ((qh << (8 - 2 * l)) & 0x300)));
+#pragma unroll
         for (int j = 0; j < 8; ++j) y[8 * l + j] = db[l / 2] * grid[j] * (sg[l] & kmask_iq2xs[j] ? -1.f : 1.f);
     }
 }
-G9_DQ(GGML_TYPE_IQ3_XXS, 256, 98) {
+G9_DQ_BYTES(GGML_TYPE_IQ3_XXS, 256, 98) {
     const float d = ldh(b);
-    const uint8_t * qs = b + 2 + 8 * s;
+    const auto qs = b + 2 + 8 * s;
     const uint32_t a = ld32(b + 66 + 4 * s);
     const float db = d * (0.5f + (a >> 28)) * 0.5f;
+#pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint8_t signs = ksigns_iq2xs[(a >> 7 * l) & 127];
         const uint8_t * g1 = (const uint8_t *) (iq3xxs_grid + qs[2 * l]), * g2 = (const uint8_t *) (iq3xxs_grid + qs[2 * l + 1]);
+#pragma unroll
         for (int j = 0; j < 4; ++j) {
             y[8 * l + j] = db * g1[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
             y[8 * l + j + 4] = db * g2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
@@ -227,20 +264,26 @@ G9_DQ(GGML_TYPE_IQ1_M, 256, 56) {
     }
 }
 
-// R4 super-block (repack.h): d, 2 zero bytes, scales, then 16 code bytes a sub-block
-static __device__ __forceinline__ void dq_r4(const uint8_t * b, int kind, int s, float * y) {
+// R4 super-block (repack.h): d, 2 zero bytes, scales, then 16 code bytes a sub-block.
+static __device__ __forceinline__ float r4_value(int kind, float d, int scale, int code) {
+    const float db = kind == 1 ? d * (0.5f + (float) scale) * 0.5f :
+                     kind == 2 ? d * (float) (1 + 2 * scale) : d * (0.5f + (float) scale) * 0.25f;
+    const int mi = code & 7;
+    const int mag = kind == 1 ? (mi == 7 ? 62 : 4 + 8 * mi) :
+                    kind == 2 ? 1 + 2 * mi : (mi == 0 ? 8 : mi == 1 ? 25 : 43);   // repack.cpp MX / MS / M2
+    return db * (float) (code & 8 ? -mag : mag);
+}
+
+template <class Values>
+static __device__ __forceinline__ void dq_r4(const uint8_t * b, int kind, int s, Values y) {
     const float d = ldh(b);
     const bool H = kind >= 4;
-    int s0, s1;
-    if (H) { s0 = b[4 + s] & 15; s1 = b[4 + s] >> 4; }
-    else   { s0 = s1 = (ld32(b + 4) >> 4 * s) & 15; }
+    const int scales = H ? b[4 + s] : (ld32(b + 4) >> (4 * s)) & 15;
     const uint8_t * q = b + (H ? 16 : 8) + 16 * s;
     for (int j = 0; j < 32; ++j) {
-        const int sh = j < 16 ? s0 : s1;
-        const float db = kind == 1 ? d * (0.5f + (float) sh) * 0.5f : kind == 2 ? d * (float) (1 + 2 * sh) : d * (0.5f + (float) sh) * 0.25f;
-        const int code = (q[j & 15] >> (j < 16 ? 0 : 4)) & 15, mi = code & 7;
-        const int mag = kind == 1 ? (mi == 7 ? 62 : 4 + 8 * mi) : kind == 2 ? 1 + 2 * mi : (mi == 0 ? 8 : mi == 1 ? 25 : 43);   // repack.cpp MX / MS / M2
-        y[j] = db * (float) (code & 8 ? -mag : mag);
+        const int shift = j < 16 ? 0 : 4;
+        const int scale = (H ? scales >> shift : scales) & 15;
+        y[j] = r4_value(kind, d, scale, (q[j & 15] >> shift) & 15);
     }
 }
 
@@ -282,6 +325,9 @@ __global__ void __launch_bounds__(256) k_dq(const uint8_t * __restrict__ mat, Dq
     put32(out, p, n, s, y, trans);
 }
 
+#undef G9_DQ_BYTES
+#include "gemm_skinny.inc"
+
 // transposed dequant of ROW / R4 matrices, tiled: a block takes 64 rows x 256 k; the tile's raw bytes are staged in LDS
 // with coalesced 16-bit loads (each row's 256 k are contiguous), then wave w decodes sub-blocks 2w, 2w + 1 of every
 // row (lane = row) and stores them as [k][N] (a wave writes 128 contiguous bytes an instruction).
@@ -306,7 +352,8 @@ __global__ void __launch_bounds__(256) k_dqt(const uint8_t * __restrict__ mat, D
         float y[32];
         if (R4) dq_r4(rb, p.r4, sl, y);
         else if (QK == 32) DQ<T>::run(rb + sl * BS, 0, y);
-        else DQ<T>::run(rb, sl, y);
+        else if (QK == 64) DQ<T>::run(rb + (sl >> 1) * BS, sl & 1, y);   // a 256-k tile is 4 blocks of 18 B: hand over the block, pass the sub-block
+        else DQ<T>::run(rb, sl, y);                                       // QK == 256: a 256-k tile IS one block, so rb is already its first byte
         __half * o = out + (kt * 256 + sl * 32) * p.ldo + n0 + r;
 #pragma unroll
         for (int j = 0; j < 32; ++j) o[(int64_t) j * p.ldo] = __float2half(y[j]);
@@ -377,7 +424,8 @@ bool dq_supported(ggml_type t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: return true;
+        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_Q2_0: return true;
         default: return false;
     }
 }
@@ -406,7 +454,7 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
             G9_C(GGML_TYPE_Q8_0) G9_C(GGML_TYPE_Q4_0) G9_C(GGML_TYPE_Q4_1) G9_C(GGML_TYPE_Q5_0) G9_C(GGML_TYPE_Q5_1) G9_C(GGML_TYPE_IQ4_NL)
             G9_C(GGML_TYPE_IQ4_XS) G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K)
             G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
-            G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M)
+            G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M) G9_C(GGML_TYPE_Q2_0)
 #undef G9_C
             default: break;
         }
@@ -416,7 +464,7 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
         G9_C(GGML_TYPE_Q8_0) G9_C(GGML_TYPE_Q4_0) G9_C(GGML_TYPE_Q4_1) G9_C(GGML_TYPE_Q5_0) G9_C(GGML_TYPE_Q5_1) G9_C(GGML_TYPE_IQ4_NL)
         G9_C(GGML_TYPE_IQ4_XS) G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q3_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K)
         G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
-        G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M)
+        G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M) G9_C(GGML_TYPE_Q2_0)
 #undef G9_C
         case GGML_TYPE_F32:  k_dq_f<0><<<gr, 256, 0, st>>>(mat, p, out, tr); break;
         case GGML_TYPE_F16:  k_dq_f<1><<<gr, 256, 0, st>>>(mat, p, out, tr); break;
@@ -1005,6 +1053,7 @@ __global__ void k_mmq_red(const float * __restrict__ part, int ks, int N, int T,
 }
 
 #include "mmq_pf.inc"   // G9_PF_MMQ: k_mmq<1, true, true> with the next k-slice in flight
+#include "mmq_sg.inc"   // G9_MMQ_SG: the big Q8_0 v4 prompt GEMMs with the activations in SGPRs, no LDS
 
 // V3: wr [N][nsb + 1] from wsd [N][nsb]: wr[s] = D'(s - 1) / D'(s) (wr[0] = 1), wr[nsb] = D'(nsb - 1); D' = the last
 // nonzero D (zero superblocks have zero sub-scales, so any D' works for them)
@@ -1223,6 +1272,8 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     G9_RB(rocblas_set_stream(h, s));
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
+    const char * skinny = getenv("G9_GEMM_SKINNY");
+    skinny_ = skinny && !strcmp(skinny, "1");
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
     { if (own_queue) sdq_ = stream_own_queue(0); else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking)); }
     for (int i = 0; i < 2; ++i) { G9_CK(hipEventCreateWithFlags(&ev_dq_[i], hipEventDisableTiming)); G9_CK(hipEventCreateWithFlags(&ev_mm_[i], hipEventDisableTiming)); }
@@ -1233,6 +1284,9 @@ void Gemm::set_stream(hipStream_t s) {
 }
 
 Gemm::~Gemm() {
+    if (getenv("G9_GEMM_SKINNY_TRACE")) {
+        std::fprintf(stderr, "gemm: fused skinny launches %llu\n", skinny_dispatches_);
+    }
     if (h_) rocblas_destroy_handle((rocblas_handle) h_);
     for (int i = 0; i < 2; ++i) { (void) hipEventDestroy(ev_dq_[i]); (void) hipEventDestroy(ev_mm_[i]); }
     if (sdq_) (void) hipStreamDestroy(sdq_);
@@ -1310,6 +1364,14 @@ void Gemm::begin() {
 }
 
 void Gemm::run(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt) {
+    if (ldo != W.L.N && ldo >= W.L.N && skinny_ && !xjoin && (skinny_force_ || int8_path(W))) {
+        const auto route = skinny_route(W.L, ldx, nt, skinny_force_);
+        if (route != SkinnyRoute::None) {
+            run_skinny(W, x, ldx, out, ldo, nt, route, st_);
+            ++skinny_dispatches_;
+            return;
+        }
+    }
     if (ldo != W.L.N) throw std::runtime_error("gemm: ldo != N");
     const DevMat * w1 = &W;
     run_multi(&w1, 1, x, ldx, &out, nt);
@@ -1326,6 +1388,21 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         g.w[j] = W[j];
         if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
         g.i8 = g.i8 && dq8_supported(W[j]->L.type);
+    }
+    // Benchmark controls can force a route. Normal dispatch admits the
+    // entire group against the native int8 crossover before any launch.
+    if (skinny_ && !xjoin && (skinny_force_ || g.i8)) {
+        SkinnyRoute routes[4];
+        bool supported = true;
+        for (int j = 0; j < nw; ++j) {
+            routes[j] = skinny_route(W[j]->L, ldx, nt, skinny_force_);
+            supported &= routes[j] != SkinnyRoute::None;
+        }
+        if (supported) {
+            for (int j = 0; j < nw; ++j) run_skinny(*W[j], x, ldx, out[j], W[j]->L.N, nt, routes[j], st_);
+            skinny_dispatches_ += nw;
+            return;
+        }
     }
     if (g.i8)
         for (int j = 0; j < nw; ++j) { if (dq8_s16(W[j]->L)) g.sp = 2; if (dq8_min(W[j]->L)) g.mn = true; }
@@ -1451,12 +1528,141 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
 }
 
 
-void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
-    const int64_t N = g.N(), K = g.w[0]->L.K;
+// LoRA beside the weights. A [r][K]; B in groups of four rows, [r / 4][N][4], r a multiple of 4: a lane reads 8 bytes at a time,
+// and the loads of several steps are in flight together (reading by twos and row by row took 3 to 4 times as long).
+typedef _Float16 lr_h4 __attribute__((ext_vector_type(4)));
+typedef float lr_f4 __attribute__((ext_vector_type(4)));
+typedef const __attribute__((address_space(4))) float * lr_cptr;   // the same for every lane: scalar loads
+
+// Two rows of A a group: the lanes' partial sums, then a tree of 16 x 16 (a fixed order).
+__global__ void k_lora_a(LowRankMul m, const float * __restrict__ x, float * __restrict__ ax) {
+    __shared__ float l[2][256];
+    const int tid = threadIdx.x, row = 2 * blockIdx.x, t = blockIdx.y, R = m.r0[m.n];
+    int j = 0;
+    while (row >= m.r0[j + 1]) ++j;   // r is a multiple of 4: both rows are pair j's
+    const int K4 = m.K / 4;
+    const lr_h4 * A0 = (const lr_h4 *) m.A[j] + (size_t) (row - m.r0[j]) * K4, * A1 = A0 + K4;
+    const lr_f4 * v = (const lr_f4 *) (x + (size_t) t * m.K);
+    lr_f4 s0 = 0.0f, s1 = 0.0f;
+#pragma unroll 6
+    for (int k = tid; k < K4; k += 256) {
+        const lr_f4 y = v[k];
+        s0 += __builtin_convertvector(A0[k], lr_f4) * y;
+        s1 += __builtin_convertvector(A1[k], lr_f4) * y;
+    }
+    float a[2] = {(s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w)};
+    l[0][tid] = a[0]; l[1][tid] = a[1];
+    __syncthreads();
+    if (tid < 16)
+        for (int q = 0; q < 2; ++q) { float s = 0; for (int i = 0; i < 16; ++i) s += l[q][tid + 16 * i]; a[q] = s; }
+    __syncthreads();
+    if (tid < 16) { l[0][tid] = a[0]; l[1][tid] = a[1]; }
+    __syncthreads();
+    if (tid < 2) { float s = 0; for (int i = 0; i < 16; ++i) s += l[tid][i]; ax[(size_t) t * R + row + tid] = s; }
+}
+
+// sum over r of B[r][n] * y[r]
+__device__ __forceinline__ float lora_row(const void * B, int N, int n, int r, const float * y) {
+    const lr_h4 * b = (const lr_h4 *) B + n;
+    lr_cptr c = (lr_cptr) y;
+    float a = 0;
+#pragma unroll 12
+    for (int i = 0; i < r / 4; ++i) {
+        const lr_f4 w = __builtin_convertvector(b[(size_t) i * N], lr_f4);
+        a += w.x * c[4 * i] + w.y * c[4 * i + 1] + w.z * c[4 * i + 2] + w.w * c[4 * i + 3];
+    }
+    return a;
+}
+
+__global__ void k_lora_b(LowRankMul m, const float * __restrict__ ax) {
+    const int g = blockIdx.x, t = blockIdx.y;
+    int j = 0;
+    while (g >= m.g0[j + 1]) ++j;
+    const int N = m.N[j], n = (g - m.g0[j]) * 256 + threadIdx.x;
+    if (n >= N) return;
+    m.y[j][(size_t) t * N + n] += m.s[j] * lora_row(m.B[j], N, n, m.r0[j + 1] - m.r0[j], ax + (size_t) t * m.r0[m.n] + m.r0[j]);
+}
+
+// gate (pair 0) and up (pair 1) plus their LoRA, the SwiGLU, its fp32 (down's LoRA reads it) and its q8_1
+__global__ void k_lora_glu(LowRankMul m, const float * __restrict__ ax, float * __restrict__ h, block_q8_1 * __restrict__ q) {
+    const int t = blockIdx.y, N = m.N[0], n = blockIdx.x * 256 + threadIdx.x;
+    if (n >= N) return;   // N % 32 == 0: whole blocks
+    const float * y = ax + (size_t) t * m.r0[2];
+    const float g = m.y[0][(size_t) t * N + n] + m.s[0] * lora_row(m.B[0], N, n, m.r0[1], y);
+    const float u = m.y[1][(size_t) t * N + n] + m.s[1] * lora_row(m.B[1], N, n, m.r0[2] - m.r0[1], y + m.r0[1]);
+    const float x = (g / (1.0f + expf(-g))) * u;
+    h[(size_t) t * N + n] = x;
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t c = amax == 0.0f ? 0 : roundf(x / d);
+    int sum = c;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    block_q8_1 * b = q + (size_t) t * (N / 32) + n / 32;
+    b->qs[n % 32] = c;
+    if (n % 32 == 0) b->ds = make_half2(d, d * sum);
+}
+
+// B's [r / 4][N][4] fp16 -> [r][N] fp32, for the GEMM
+__global__ void k_lora_b32(const __half * __restrict__ x, float * __restrict__ y, int N, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const int64_t g = i / 4 / N, c = i / 4 % N;
+    y[(g * 4 + i % 4) * N + c] = __half2float(x[i]);
+}
+
+void low_rank_glu(const LowRankMul & m, const float * x, float * ax, float * h, void * q8, int nt, hipStream_t s) {
+    low_rank_ax(m, x, ax, nt, s);
+    k_lora_glu<<<dim3((m.N[0] + 255) / 256, nt), 256, 0, s>>>(m, ax, h, (block_q8_1 *) q8);
+}
+
+void low_rank_ax(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
+    k_lora_a<<<dim3((m.r0[m.n] + 1) / 2, nt), 256, 0, s>>>(m, x, ax);
+}
+
+void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s) {
+    low_rank_ax(m, x, ax, nt, s);
+    k_lora_b<<<dim3(m.g0[m.n], nt), 256, 0, s>>>(m, ax);
+}
+
+void Gemm::low_rank(const LowRankMul & m, const float * x, int nt) {
+    rocblas_handle h = (rocblas_handle) h_;
+    const int R = m.r0[m.n], K = m.K;
+    size_t nb = 0;
+    for (int j = 0; j < m.n; ++j) nb = std::max(nb, (size_t) m.N[j] * (m.r0[j + 1] - m.r0[j]));
+    grow(lra_, (size_t) R * K * 4, st_);
+    grow(lrb_, nb * 4, st_);
+    grow(lry_, (size_t) nt * R * 4, st_);
+    for (int j = 0; j < m.n; ++j) {
+        const int64_t n = (int64_t) (m.r0[j + 1] - m.r0[j]) * K;
+        k_h2f<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>((const __half *) m.A[j], K, lra_.as<float>() + (size_t) m.r0[j] * K, K, n);
+    }
+    const float one = 1.0f, zero = 0.0f;
+    G9_RB(rocblas_sgemm(h, rocblas_operation_transpose, rocblas_operation_none, R, nt, K, &one, lra_.as<float>(), K, x, K, &zero, lry_.as<float>(), R));
+    for (int j = 0; j < m.n; ++j) {
+        const int r = m.r0[j + 1] - m.r0[j], N = m.N[j];
+        const int64_t n = (int64_t) r * N;
+        k_lora_b32<<<(unsigned) ((n + 255) / 256), 256, 0, st_>>>((const __half *) m.B[j], lrb_.as<float>(), N, n);
+        G9_RB(rocblas_sgemm(h, rocblas_operation_none, rocblas_operation_none, N, nt, r, &m.s[j], lrb_.as<float>(), N, lry_.as<float>() + m.r0[j], R, &one, m.y[j], N));
+    }
+}
+
+void Gemm::qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs) {
     const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = (size_t) nt * (K / 16) * 4;
     grow(qx_, xqb + xdb + xsb + 64, st_);
-    int8_t * xq = qx_.as<int8_t>();
-    float * xd = (float *) (xq + xqb), * xs = (float *) ((uint8_t *) xd + xdb);
+    *xq = qx_.as<int8_t>();
+    *xd = (float *) (*xq + xqb); *xs = (float *) ((uint8_t *) *xd + xdb);
+}
+
+void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
+    const int64_t N = g.N(), K = g.w[0]->L.K;
+    const bool pre = pq_x_ == x && pq_nt_ == nt && pq_K_ == K && ldx == K && !xjoin;   // x's int8 rows are in qx_ already
+    pq_x_ = nullptr;
+    const size_t xqb = (size_t) nt * K, xdb = (size_t) nt * (K / 32) * 4, xsb = (size_t) nt * (K / 16) * 4;
+    int8_t * xq; float * xd, * xs;
+    qx_for(nt, K, &xq, &xd, &xs);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nb = (int64_t) nt * (K / 32);
@@ -1469,7 +1675,7 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         xjoin(hq, xq, xj_kd / 4, nr);
         xjoin(hd, xd, xj_kd / 32, nr);
         if (g.mn) xjoin(hs, xs, xj_kd / 16, nr);
-    } else
+    } else if (!pre)
     k_qx<<<(unsigned) ((nb + 255) / 256), 256, 0, st_>>>(x, ldx, K, nb, xq, xd, g.mn ? xs : nullptr);
     const int i = pos_++;
     cur_.push_back(g);
@@ -1533,7 +1739,14 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         bool pf = pfon && (int64_t) nt * K < ((int64_t) 1 << 31);   // k_mmq_pf: 32-bit offsets, one matrix a 128-row tile
         for (int j = 0; j < g.n && pf; ++j)
             pf = q8.c0[j] % 128 == 0 && (uint64_t) q8.rg_bytes[j] * (uint64_t) ((g.w[j]->L.N + 63) / 64) < ((uint64_t) 1 << 32);
-        if (pf) k_mmq_pf<<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        static const bool pfasm = !(getenv("G9_PF_ASM") && !strcmp(getenv("G9_PF_ASM"), "0"));   // k_mmq_pf's hand-scheduled loop
+        // k_mmq_sg: same bits as k_mmq_pf, less energy per output (faster at the power cap); N >= 2048 and no split-K, where
+        // its 32-token x 256-row blocks fill the card
+        static const bool sgon = !(getenv("G9_MMQ_SG") && !strcmp(getenv("G9_MMQ_SG"), "0"));
+        if (pf && pfasm && sgon && K % 128 == 0 && N >= 2048 && ks == 1)
+            k_mmq_sg<<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8);
+        else if (pf && pfasm && K % 128 == 0) k_mmq_pf<true><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+        else if (pf) k_mmq_pf<false><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
         else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
     } else if (g.sp == 2) {
         if (ld) k_mmq<2, true><<<grk, 256, 0, st_>>>(wq, ws, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
@@ -1604,8 +1817,29 @@ __global__ void k_attn_gate(const float * __restrict__ O, const float * __restri
     ao[o] = gate ? O[i] * (1.0f / (1.0f + expf(-gate[o]))) : O[i];   // no gate (plain attention): the output as is
 }
 
+// Dequantize one KV head g of a q8_0 KV cache ([nk][n_head_kv][16 + hd]) into contiguous fp16 [nk][hd]
+__global__ void __launch_bounds__(256) k_attn_q8_to_f16(const uint8_t * __restrict__ src, __half * __restrict__ dst,
+                                                        int g, int n_head_kv, int hd) {
+    const int t = threadIdx.x;
+    const int64_t row_idx = (int64_t) blockIdx.x;
+    const uint8_t * row = src + (row_idx * n_head_kv + g) * (16 + hd);
+    const float d = __half2float(((const __half *) row)[t >> 5]);
+    dst[row_idx * hd + t] = __float2half((float) (int8_t) row[16 + t] * d);
+}
+
+// Dequantize one KV head g of a TQ4 KV cache ([nk][n_head_kv][136]) into rotated fp16 [nk][hd] (hd = 256)
+__global__ void __launch_bounds__(256) k_attn_tq4_to_f16(const uint8_t * __restrict__ src, __half * __restrict__ dst,
+                                                         int g, int n_head_kv, int hd) {
+    const int t = threadIdx.x;
+    const int64_t row_idx = (int64_t) blockIdx.x;
+    const uint8_t * row = src + (row_idx * n_head_kv + g) * TQ4_RB;
+    const float d = __half2float(((const __half *) row)[t >> 6]);
+    const int q = tq4_nibble_i8(tq4_get_nibble(row + 8, t));
+    dst[row_idx * hd + t] = __float2half((float) q * d);
+}
+
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-                int n_head, int n_head_kv, int hd, float scale) {
+                int n_head, int n_head_kv, int hd, float scale, int kv_type) {
     const int G = n_head / n_head_kv;
     const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
     static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
@@ -1614,9 +1848,29 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
     grow(as_, (size_t) G * tb * nkmax * 4, st_);
     grow(ap_, (size_t) G * tb * nkmax * 2, st_);
     grow(ao_, (size_t) G * tb * hd * 4, st_);
+    if (kv_type != 0) {
+        grow(ak_, (size_t) nkmax * hd * 2, st_);
+        grow(av_, (size_t) nkmax * hd * 2, st_);
+    }
     rocblas_handle h = (rocblas_handle) h_;
     const float one = 1.0f, zero = 0.0f;
-    for (int g = 0; g < n_head_kv; ++g)
+    for (int g = 0; g < n_head_kv; ++g) {
+        const __half * kh = (const __half *) kc + (int64_t) g * hd;
+        const __half * vh = (const __half *) vc + (int64_t) g * hd;
+        rocblas_int ldkv = (rocblas_int) L;
+        if (kv_type == 1) {
+            k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
+            k_attn_q8_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
+            kh = ak_.as<__half>();
+            vh = av_.as<__half>();
+            ldkv = (rocblas_int) hd;
+        } else if (kv_type == 2) {
+            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) kc, ak_.as<__half>(), g, n_head_kv, hd);
+            k_attn_tq4_to_f16<<<(unsigned) nkmax, (unsigned) hd, 0, st_>>>((const uint8_t *) vc, av_.as<__half>(), g, n_head_kv, hd);
+            kh = ak_.as<__half>();
+            vh = av_.as<__half>();
+            ldkv = (rocblas_int) hd;
+        }
         for (int t0 = 0; t0 < nt; t0 += tb) {
             const int t1 = std::min(nt, t0 + tb), rows = G * (t1 - t0);
             const int nk = pbase + t1;
@@ -1624,17 +1878,18 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
             k_attn_q2h<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(q, aq_.as<__half>(), t0, rows, G, g, n_head, hd);
             // S[r][key] (column-major C(key, r)) = K(key, :) . Q(r, :)
             G9_RB(rocblas_gemm_ex(h, rocblas_operation_transpose, rocblas_operation_none, nk, rows, hd, &scale,
-                (const __half *) kc + (int64_t) g * hd, rocblas_datatype_f16_r, (rocblas_int) L, aq_.p, rocblas_datatype_f16_r, hd,
+                kh, rocblas_datatype_f16_r, ldkv, aq_.p, rocblas_datatype_f16_r, hd,
                 &zero, as_.p, rocblas_datatype_f32_r, nk, as_.p, rocblas_datatype_f32_r, nk, rocblas_datatype_f32_r,
                 rocblas_gemm_algo_standard, 0, 0));
             k_attn_softmax<<<rows, 256, 0, st_>>>(as_.as<float>(), ap_.as<__half>(), nk, pbase, t0, G);
             // O[r][d] (column-major C(d, r)) = sum_key V(key, d) P(r, key)
             G9_RB(rocblas_gemm_ex(h, rocblas_operation_none, rocblas_operation_none, hd, rows, nk, &one,
-                (const __half *) vc + (int64_t) g * hd, rocblas_datatype_f16_r, (rocblas_int) L, ap_.p, rocblas_datatype_f16_r, nk,
+                vh, rocblas_datatype_f16_r, ldkv, ap_.p, rocblas_datatype_f16_r, nk,
                 &zero, ao_.p, rocblas_datatype_f32_r, hd, ao_.p, rocblas_datatype_f32_r, hd, rocblas_datatype_f32_r,
                 rocblas_gemm_algo_standard, 0, 0));
             k_attn_gate<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(ao_.as<float>(), gate, ao, t0, rows, G, g, n_head, hd);
         }
+    }
 }
 
 } // namespace g9

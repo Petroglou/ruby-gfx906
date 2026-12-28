@@ -14,12 +14,15 @@
 // No GPU needed.
 #include "gguf_file.h"
 #include "config.h"
+#include "../src/models/nemotron-cascade3/cascade.h"
+#include "planner.h"
 #include "repack.h"
 #include "model.h"
 #include "mv.h"
 #include "qwen35.h"
 #include "inkling.h"
 #include "glimmer.h"
+#include "nemochonk.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include <cstdio>
@@ -39,7 +42,8 @@ static int block_of(const std::string & n) {   // blk.<i>. -> i, else -1
 static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
-    return inkling_is_mat(t);
+    if (mc.arch == Arch::INKLING) return inkling_is_mat(t);
+    return false;
 }
 
 static void layouts(const GGUFFile & f, const ModelConfig & mc) {
@@ -105,6 +109,12 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
 
 // Glimmer: one card, then each rank of the tensor split (G9_TSPLIT=a,b), f16 KV, the default prefill chunk, no taps and 5
 // (DFlash2's target_layers)
+// one line in fit_report's form: a model with one f16 sequence (Cascade-3, NemoChonk)
+static void fit_line(FitPlan p, const char * mtp, int trained, double gb_free) {
+    p.free = size_t(gb_free * 1e9);
+    printf("    f16  KV, MTP %s: weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token: most that fits --ctx %d\n", mtp, p.weights / 1e9,
+           (p.fixed + p.per_slot) / 1e9, p.per_token / 1024.0, std::min(p.max_ctx(1), trained));
+}
 static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, double gb_free) {
     const size_t fr = (size_t) (gb_free * 1e9);
     const int chunk = GlimmerOptions().prefill_chunk;
@@ -130,7 +140,29 @@ int main(int argc, char ** argv) {
     try {
         GGUFFile f;
         f.open(argv[1]);
-        if (lays) { layouts(f, load_config(f)); return 0; }
+        if (lays) {
+            ModelConfig lm = load_config(f);
+            if (lm.arch == Arch::NEMOTRON) {
+                printf("%s: tensor layouts are not classified (%s)\n", f.arch().c_str(),
+                       Cascade::matches(lm) ? "Cascade-3 uses packed projections and native embedding rows" : "unknown Nemotron geometry");
+                return 0;
+            }
+            if (lm.arch == Arch::NEMOCHONK) {
+                printf("# arch nemochonk tied 0 n_expert_used %d\n", lm.nemo.active_experts);
+                for (const auto & w : plan_nemochonk_weights(f, lm.nemo)) {
+                    const auto & t = *w.tensor;
+                    const auto & mat = w.layout;
+                    if (!mat.blck) continue;
+                    const int b = block_of(t.name);
+                    const char * role = b < 0 ? "head" : b >= lm.nemo.layers ? "mtp" : "trunk";
+                    printf("M\t%s\t%d\t%s\t%lld\t%lld\t%lld\t%d\t1\t%s\tv4\t%d\t0\n",
+                           t.name.c_str(), int(t.type), type_name(t.type), (long long) mat.K, (long long) mat.N,
+                           (long long) mat.n_mat, mat.n_mat > 1 ? lm.nemo.active_experts : 1, role, int(mat.type));
+                }
+                return 0;
+            }
+            layouts(f, lm); return 0;
+        }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
         for (auto & m : f.missing_files()) printf("  not found: %s (the Qwen4 n-gram table is looked for at load: G9_PLE)\n", m.c_str());
         if (keys) for (auto & k : f.keys()) if (k.rfind("tokenizer.", 0) != 0) printf("  %s = %s\n", k.c_str(), f.describe(k).c_str());
@@ -151,7 +183,7 @@ int main(int argc, char ** argv) {
             // a matrix the engine uploads (not the host-side embeddings): decode and prefill kernels (model.h)
             if (note.empty() && engine_mat(mc, t) && t.name != "per_layer_token_embd.weight" &&
                 t.name != "token_embd.weight") {
-                note = matrix_kernel_gap(t);
+                note = matrix_kernel_gap(t, qwen ? qwen35_prefill_route : nullptr);   // what this engine would actually refuse
                 if (!note.empty()) gap += t.nbytes;
             }
             if (tens || !note.empty())
@@ -162,8 +194,17 @@ int main(int argc, char ** argv) {
         for (auto & [k, v] : hist) printf(" %s %.1f%% (%d)", k.c_str(), 100.0 * v.first / total, v.second);
         printf("\n  matrices without a v4 layout: %.3f GB\n", unsup / 1e9);
         printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
-        if (fit && qwen) fit_report(argv[1], f, mc.qwen, fit_gb);
-        if (fit && mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
+        if (fit) {
+            if (Cascade::matches(mc)) {
+                fit_line(Cascade::fit(f, mc, false), "off", mc.qwen.n_ctx_train, fit_gb);
+            } else if (qwen || mc.arch == Arch::NEMOTRON) fit_report(argv[1], f, mc.qwen, fit_gb);
+            else if (mc.arch == Arch::GLIMMER) fit_report_glimmer(f, mc.glim, fit_gb);
+        }
+        if (fit && mc.arch == Arch::NEMOCHONK) {
+            const std::string head = NemoChonk::find_draft(argv[1], mc.nemo, "");
+            fit_line(NemoChonk::fit(f, mc.nemo, "", false), "off", mc.nemo.max_ctx, fit_gb);
+            if (!head.empty()) fit_line(NemoChonk::fit(f, mc.nemo, head, false), "on ", mc.nemo.max_ctx, fit_gb);
+        }
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

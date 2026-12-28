@@ -3,6 +3,8 @@
 Each entry gives the symptom (usually the exact message), the cause and the fix. Messages starting with `ruby:` come
 from the Docker entrypoint; the others come from `g9-server`, `g9-gen` or `g9-info`.
 
+Start with [`ruby doctor`](utilities.md#doctor): it checks the machine, your models and the running server.
+
 Not here? Read the [FAQ](faq.md), then ask in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions)
 with the full log and the output of `g9-info` on your model file.
 
@@ -15,6 +17,7 @@ with the full log and the output of `g9-info` on your model file.
 - [The server can't be reached](#the-server-cant-be-reached)
 - [It is slower than expected](#it-is-slower-than-expected)
 - [Qwen4 stops answering](#qwen4-stops-answering)
+- [A GPU kernel gave up waiting](#a-gpu-kernel-gave-up-waiting)
 - [Extra text in a JSON reply](#extra-text-in-a-json-reply)
 - [MTP head files](#mtp-head-files)
 - [Request errors](#request-errors)
@@ -121,7 +124,7 @@ cache with `G9_KV_HOST=1`.
 **`config: unsupported architecture X`** or **`g9-server: unsupported architecture`**
 
 - Cause: the file is not one of the architectures Ruby runs: Qwen3.8-27B and Qwen3.5 (`qwen35`), Qwen4-35B-A3B, Inkling 2
-  Mini (`inkling2`), [Muse Glimmer](muse-glimmer.md) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
+  Mini (`inkling2`), [Muse Glimmer](muse-glimmer.md), [NemoChonk](../models/nemochonk/README.md), [Nemotron Cascade-3](../models/nemotron-cascade3/README.md) and Flint, with their fine-tunes. Clef-2 starts with `--clef`, and embedding or reranker models with
   `--embed` / `--rerank`.
 - Fix: check with `g9-info MODEL.gguf`; its second line names the architecture. For other models, use llama.cpp.
   You can ask for a model in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/new?category=ideas).
@@ -212,6 +215,20 @@ cache with `G9_KV_HOST=1`.
 - Inside the container the server always listens on all interfaces. Who can reach it depends on `-p`: with
   `-p 127.0.0.1:8080:8080` only this machine can.
 
+**`docker ps` says `unhealthy`**
+
+- `/health` failed three times in a row. `curl http://127.0.0.1:8080/health` says why. `stuck` means that a running request has made no progress
+  for five minutes: restart the container, and see [Qwen4 stops answering](#qwen4-stops-answering) if it was Qwen4.
+- `starting` is normal while a big model loads.
+
+**HTTP 429 or 529, "try again"**
+
+- 256 requests are already waiting for a slot. The reply's `Retry-After` header says when to try again. `G9_QUEUE_MAX` changes the limit, `0` turns it off.
+
+**A reply ends with "the server is stopping"**
+
+- `docker stop` gives running replies 8 seconds. For longer ones: `-e G9_STOP_WAIT=60`, and `docker stop -t 70`.
+
 **No answer for about a minute after start**
 
 - The model is still loading. The server is ready when it prints `g9-server: ... on http://...`.
@@ -267,13 +284,27 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
 
 ## Qwen4 stops answering
 
-2.2.2 turns on [faster kernels](env.md#faster-qwen4-kernels) for Qwen4-35B-A3B UD-Q4_K_XL and UD-Q5_K_XL. If the server stops in the
+Ruby uses [faster kernels](env.md#faster-qwen4-kernels) for seven Qwen4-35B-A3B files. If the server stops in the
 middle of a reply or while it loads the model:
 
 - Save the end of the server log, then restart with `-e G9_FAST=0` (native: `G9_FAST=0` before `g9-server`).
 - Leave `G9_R5_ROUTER` and `G9_R6_HC` unset. A long rewrite stalled with both on, and I haven't found the cause.
 - Please [open an issue](https://github.com/G0ldd1/ruby-gfx906/issues) with your model file, your flags and the log, even if `G9_FAST=0`
   fixes it.
+
+## A GPU kernel gave up waiting
+
+Since 2.2.3 a wait that is stuck for 30 seconds ends with an error in place of a silent hang. The server stops, and you can start it again.
+
+| Message | What it means |
+|---|---|
+| `a GPU kernel waited longer than 30 s and gave up: NAME, card N, ...` | One card: part of a kernel never got its turn. `G9_WAIT_LIMIT` sets the seconds |
+| `exchange N waited 30 s for the other card` | Two cards: one of them was late or stopped |
+| `a group of the recurrent kernel waited 30 s for the others` | Two cards: part of a kernel on that card didn't start |
+| `N group waits in a feed-forward kernel took 30 s` | Two cards: the same, or the other card was late |
+
+Please [open an issue](https://github.com/G0ldd1/ruby-gfx906/issues) with the whole message, your model file, your flags and `dmesg` from the host. For a row split, add it to
+[#57](https://github.com/G0ldd1/ruby-gfx906/issues/57).
 
 ## Extra text in a JSON reply
 
@@ -294,7 +325,7 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
 - A file without the head runs with MTP off. If you have the head as a separate GGUF, load it with
   `--mtp-file F` (Docker: `ARGS="--mtp-file /models/F.gguf"`). It must hold the `blk.64.nextn` block, or Ruby stops
   with `qwen35: F has no blk.64.nextn block`.
-- Inkling 2 Mini and Flint have no MTP. Muse Glimmer uses an optional DFlash-2 drafter instead of an MTP head.
+- Inkling 2 Mini, Nemotron Cascade-3 and Flint have no MTP. Muse Glimmer uses an optional DFlash-2 drafter instead of an MTP head.
 - If the MTP head makes the model just miss a 16 GB card, `--mtp 0` leaves it unloaded.
 
 ## Request errors

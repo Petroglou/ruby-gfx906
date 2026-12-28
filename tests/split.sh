@@ -9,7 +9,9 @@ else
     M=$(models_dir)/$dir/$file; [ -f "$M" ] || { res S.$name.model FAIL "model file missing: $M"; continue; }
     if ! srv_start "$name-S" "$(dirname "$M")" "$(basename "$M")" $env G9_SPLIT=1,0 G9_VRAM_LIMIT_GB=16; then
       res S.$name.start FAIL "split server did not come up ($name-S-server.log)"; srv_stop "$name-S"; continue; fi
-    python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" | while read -r st c detail; do res "${c/C./S.}" "$st" "$detail"; done
+    timeout 3600 python3 -I "$T/contract.py" $PORT "$name" "$T/golden/$name.json" "$OUT" > "$OUT/S-$name-contract.txt" 2> "$OUT/S-$name-contract.txt.err" < /dev/null; rc=$?
+    while read -r st c detail; do res "${c/C./S.}" "$st" "$detail"; done < "$OUT/S-$name-contract.txt"
+    ended S.$name.contract-end "$OUT/S-$name-contract.txt" $rc
     srv_stop "$name-S"
     l=$(grep -E "layer split: layers" "$OUT/$name-S-server.log" | head -1)
     [ -n "$l" ] && res S.$name.on PASS "$l" || res S.$name.on FAIL "the server did not split ($name-S-server.log)"
@@ -29,7 +31,9 @@ else
     for kind in rsplit:G9_RSPLIT cards:G9_CARDS; do
       k=${kind%%:*}; v=${kind#*:}
       if srv_start "qwen4-S-$k" "$(dirname "$M")" "$(basename "$M")" $env $v=0,1 CTX=16384 SLOTS=4; then
-        python3 -I "$T/contract.py" $PORT qwen4 "$T/golden/qwen4.json" "$OUT" | while read -r st c detail; do res "${c/C./S.$k.}" "$st" "$detail"; done
+        timeout 3600 python3 -I "$T/contract.py" $PORT qwen4 "$T/golden/qwen4.json" "$OUT" > "$OUT/S-$k-contract.txt" 2> "$OUT/S-$k-contract.txt.err" < /dev/null; rc=$?
+        while read -r st c detail; do res "${c/C./S.$k.}" "$st" "$detail"; done < "$OUT/S-$k-contract.txt"
+        ended S.$k.contract-end "$OUT/S-$k-contract.txt" $rc
         timeout 3600 python3 -I "$T/soak.py" $PORT "$OUT/S-$k-soak.json" 32 4 > "$OUT/S-$k-soak.txt" 2>&1
         l=$(grep -E ^soak: "$OUT/S-$k-soak.txt")
         [[ "$l" == *" 0 failures, 0 text mismatches"* ]] && res S.qwen4.$k-soak PASS "$l" || res S.qwen4.$k-soak FAIL "${l:-no result} (S-$k-soak.txt)"
@@ -46,6 +50,15 @@ else
       fi
     else res S.qwen4.row-abort.start FAIL "row-split forward_n server did not come up"; fi
     srv_stop qwen4-S-row-abort
+    # the same on the default prompt route, 20 times: the test above reads with forward_n only
+    if srv_start qwen4-S-row-abort-pf "$(dirname "$M")" "$(basename "$M")" $env G9_RSPLIT=0,1 \
+      CTX=131072 SLOTS=4 MTP=2 KV=q8_0 ALIAS=qwen4-35b-a3b; then
+      n=0
+      for i in $(seq 20); do python3 -I "$T/row_abort.py" "$PORT" --same >> "$OUT/S-row-abort-pf.txt" 2>&1 || break; n=$i; done
+      if [ "$n" = 20 ]; then res S.qwen4.row-abort-pf PASS "20 of 20: slot released, same replies before and after (S-row-abort-pf.txt)"
+      else res S.qwen4.row-abort-pf FAIL "round $((n + 1)) of 20 failed (S-row-abort-pf.txt)"; fi
+    else res S.qwen4.row-abort-pf.start FAIL "row-split server did not come up"; fi
+    srv_stop qwen4-S-row-abort-pf
     gpu_clean "after qwen4 S row abort" || true
   fi
 fi

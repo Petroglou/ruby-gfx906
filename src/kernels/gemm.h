@@ -27,6 +27,21 @@ void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s);
 // share 4, and a stream behind another one's kernels in the same queue waits for them.
 hipStream_t stream_own_queue(int n);
 
+// out[j][nt][N[j]] += s[j] * B[j] (A[j] x), n <= 4 LoRA pairs on the same x[nt][K]: A [r][K], B [r / 4][N][4], fp16,
+// r and K multiples of 4
+struct LowRankMul {
+    const void * A[4], * B[4];
+    float * y[4];
+    float s[4];
+    int N[4], r0[5], g0[5];          // r0: first row of pair j in the shared A x; g0: first group of 256 outputs
+    int n, K;
+};
+// decode: up to a few columns, each with the same arithmetic whatever nt is; ax: nt * r0[n] floats of scratch
+void low_rank_ax(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);   // its first half
+// gate (pair 0) and up (pair 1), same N: SwiGLU of y + LoRA into h (fp32) and q8 (q8_1); y is only read
+void low_rank_glu(const LowRankMul & m, const float * x, float * ax, float * h, void * q8, int nt, hipStream_t s);
+void low_rank_mv(const LowRankMul & m, const float * x, float * ax, int nt, hipStream_t s);
+
 class Gemm {
 public:
     explicit Gemm(hipStream_t s, bool own_queue = false);   // own_queue: the dequantising stream on a hardware queue of its own
@@ -48,11 +63,20 @@ public:
     std::function<void(const void * src, void * dst, int w, int n)> xjoin;   // n rows of w ints -> this half's places in n rows of 2 w
     int xj_kd = 0;
     static bool int8_path(const DevMat & W);
+    void low_rank(const LowRankMul & m, const float * x, int nt);   // a prefill chunk: fp32 GEMMs
+    // G9_HC_PQ: a kernel before the GEMM can write x's int8 rows itself. qx_for gives their places for nt rows of K
+    // (run_i8's buffers and layout: xq [nt][K], xd [nt][K / 32], xs [nt][K / 16]); preq(x, nt, K) then has the next
+    // run_i8, if it is on exactly that x (ldx K, nt rows, no xjoin), skip its k_qx. Any other run_i8 drops it.
+    void qx_for(int nt, int64_t K, int8_t ** xq, float ** xd, float ** xs);
+    void preq(const float * x, int nt, int64_t K) { pq_x_ = x; pq_nt_ = nt; pq_K_ = K; }
+    // Opt into the fused routes for reads of a few tokens (G9_GEMM_SKINNY=1, gemm_skinny.inc). force: any supported shape,
+    // for the measuring tool, also where it is not faster.
+    void set_skinny(bool on, bool force = false) { skinny_ = on; skinny_force_ = on && force; }
     void set_stream(hipStream_t s);   // the old one must be idle
-    // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
-    // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
+    // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over a KV cache (kv_type: 0 f16, 1 q8_0):
+    // ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-              int n_head, int n_head_kv, int hd, float scale);
+              int n_head, int n_head_kv, int hd, float scale, int kv_type = 0);
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {
@@ -64,7 +88,7 @@ private:
         bool q8v = false;              // int8: Q8_0 v4 weights read by k_mmq itself (no dequant, no slot)
         size_t bytes() const;          // slot bytes
         int64_t N() const { int64_t s = 0; for (int j = 0; j < n; ++j) s += w[j]->L.N; return s; }
-        bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
+        bool operator==(const Grp & o) const { if (n != o.n || i8 != o.i8 || mn != o.mn || v3 != o.v3 || sp != o.sp || q8v != o.q8v) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
     void prefetch(int i);
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
@@ -72,10 +96,14 @@ private:
     hipStream_t st_, sdq_ = nullptr;
     void * h_ = nullptr;           // rocblas_handle
     DevBuf xh_, oh_;               // fp16 activation / output scratch
-    DevBuf aq_, as_, ap_, ao_;
+    DevBuf aq_, as_, ap_, ao_, ak_, av_;
     DevBuf part_;                  // int8 path: split-K partials [ks][T][N] (k_mmq)
     DevBuf qx_;                    // int8 path: activations (int8, scales, 16-sums)     // attention: q fp16, scores fp32, probabilities fp16, output fp32
+    DevBuf lra_, lrb_, lry_;       // low_rank: A and B in fp32, A x
     DevBuf qh_;                    // xjoin: this card's half of qx_
+    bool skinny_force_ = false;
+    unsigned long long skinny_dispatches_ = 0;
+    bool skinny_ = false;          // gfx906 fused float GEMV/GEMM, G9_GEMM_SKINNY=1
     DevBuf slot_[2];               // fp16 weights: prefetched (slot i & 1 for matmul i), or dequantised in place (slot 0)
     Grp slot_mat_[2];
     int slot_pos_[2] = {-1, -1};
@@ -84,6 +112,9 @@ private:
     int pos_ = 0;
     bool off_ = false, pipe_ = true;
     bool prof_ = false;
+    const float * pq_x_ = nullptr;   // preq
+    int pq_nt_ = 0;
+    int64_t pq_K_ = 0;
 };
 
 } // namespace g9

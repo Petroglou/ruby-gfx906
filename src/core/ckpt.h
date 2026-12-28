@@ -30,6 +30,10 @@ public:
     // through refresh, host spill and eviction. A checkpoint is the same one only if prefix and ident both match.
     void save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident = {}, bool before_tail = false);
 
+    // room for the state after `prefix`, which the caller writes itself (Qwen35::capture_state): its bytes in the regions' order, on
+    // the card or (host) in pinned RAM. Null: no room. The caller drops it (drop_after) if it could not write it.
+    void * reserve(const std::vector<int32_t> & prefix, hipStream_t s, bool & host);
+
     // --edit-checkpoint: feed tokens [from, size - 1) with a second checkpoint before the prompt's editable end, for clients
     // that edit the last message. The caller feeds the last token separately for the next logits. Checkpoints past `from`
     // are dropped first: the KV rows from there on are rewritten, and a snapshot taken over rows fed in other chunks would no
@@ -76,6 +80,8 @@ public:
     size_t count() const { return items_.size(); }
     // the length restore_longest(tokens, s) would restore, without restoring (0: none)
     size_t longest(const std::vector<int32_t> & tokens) const;
+    // the bytes of a checkpoint of another store with the same regions (its each_prefix_of's) into this store's regions
+    void load_bytes(const void * src, bool host, hipStream_t s) { copy_in(src, host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice, s); sync_all(s); }
     // chat resume: every checkpoint with an empty ident whose prefix is a prefix of `tokens`, longer than min_len and at
     // most max_len: f(length, its bytes (bytes_per_checkpoint(), the regions in order), bytes on the host)
     void each_prefix_of(const std::vector<int32_t> & tokens, size_t min_len, size_t max_len,
@@ -88,6 +94,7 @@ private:
     void say(int what, const char * text);   // a log line, once a store and reason (audit 12-16: these were silent)
     std::vector<void *> free_host_;          // G9_CKPT_KEEP_PINNED: pinned buffers of dropped checkpoints, kept for reuse
     unsigned said_ = 0;
+    bool hold_ = false;   // reserve(): save() without the copy
     void * take_host(const Item * older_than = nullptr);
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);

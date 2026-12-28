@@ -73,7 +73,7 @@ quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured
 [fine-tunes](fine-tunes.md), for example Caveling 2 Mini.
 
 Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
-4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [Flint 40B](../models/flint/README.md) and
+4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [NemoChonk](../models/nemochonk/README.md) and [Nemotron Cascade-3](../models/nemotron-cascade3/README.md) run one text chat on a 32 GB card. [Flint 40B](../models/flint/README.md) and
 [Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
 ## Docker or native?
@@ -91,7 +91,7 @@ Ruby reuses the part of a prompt that the slot already holds: a follow-up turn i
 reply, starts where the shared part ends. A slot holds one conversation at a time, and a Qwen model's saved state
 keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
 
-Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
+Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for the Qwen models and, since 2.2.3, Muse Glimmer: when a slot moves to
 another conversation, the one it leaves is kept within the host RAM budget (in MiB), and going back to it restores it instead of
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the
 server logs how much, e.g. about 1.4 GB for a 16K-token Qwen3.8-27B chat); the oldest goes first when the budget is
@@ -109,7 +109,7 @@ one reply is being written; several at once use it or batched steps, whichever i
 The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
 the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
 The README's tables are Ruby 2.2.2 and upstream llama.cpp on the same card and files, measured from 22 to 24 December 2026: 256 tokens written, or a 512-token prompt after a warm-up pass (1,556 tokens on Inkling),
-the middle of three runs. llama.cpp's figure is its best run.
+the middle of three runs. llama.cpp's figure is its best run. The two models new in 2.2.4 were measured on 28 December.
 [bench/README.md](../bench/README.md) lists the results and the method: an idle GPU, a cool-down, one warm-up run,
 then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
 
@@ -124,21 +124,25 @@ before it ships, so the output should match llama.cpp's closely. The speed-ups a
 the [README](../README.md#speed-on-the-mi50).
 
 Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
-Qwen3.5 9B and 4B, Muse Glimmer or Inkling 2 Mini on gfx906 cards.
+Qwen3.5 9B and 4B, Muse Glimmer, NemoChonk, Nemotron Cascade-3 or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?
 
-Ruby 2.2.2 is faster than upstream llama.cpp on the models below, on the same card and GGUF file. One exception is prompt reading on Inkling 2 Mini IQ3_S,
-a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24). The [README](../README.md#models) has every file. Clef-2 isn't compared. At 150 W:
+Ruby writes faster than upstream llama.cpp on the models below, on the same card and GGUF file. llama.cpp reads prompts faster on NemoChonk, Nemotron Cascade-3 and Inkling 2 Mini IQ3_S
+(a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24)). Figures are from Ruby 2.2.2 unless a row says otherwise. The [README](../README.md#models) has every file. Clef-2 isn't compared. At 150 W:
 
 | Model | Against | Ruby | Other engine |
 |---|---|--:|--:|
+| NemoChonk Nano 95B-A7B UD-IQ2_XXS | upstream llama.cpp, decode | 65.5 tok/s (75.0 with MTP, Ruby 2.2.4) | 55.1 tok/s |
+| NemoChonk Nano 95B-A7B UD-IQ2_XXS | upstream llama.cpp, prefill 512 | 289 tok/s | 501 tok/s |
 | Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, decode | 139 tok/s (257 with MTP) | 69.4 tok/s |
 | Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512 | 1,681 tok/s | 1,102 tok/s |
+| Nemotron-Labs-Cascade-3 30B-A3B IQ4_NL | upstream llama.cpp, decode | 130 tok/s (Ruby 2.2.4) | 111 tok/s |
+| Nemotron-Labs-Cascade-3 30B-A3B IQ4_NL | upstream llama.cpp, prefill 512 | 612 tok/s | 1,075 tok/s |
+| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, decode | 31.8 tok/s (58.9 with DFlash-2, Ruby 2.2.3) | 24.6 tok/s |
 | Qwen3.8-27B UD-IQ3_XXS | upstream llama.cpp, decode | 36.7 tok/s (58.8 with MTP) | 18.9 tok/s |
 | Qwen3.8-27B UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode, older run at 190 W | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s |
 | Inkling 2 Mini UD-Q4_K_XL | upstream llama.cpp, decode | 92.4 tok/s | 42.2 tok/s |
-| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, decode | 31.6 tok/s | 24.6 tok/s |
 | Qwen3.5-9B IQ4_XS | upstream llama.cpp, decode | 104 tok/s | 85.8 tok/s |
 
 The figures with MTP are against llama.cpp without speculative decoding. Users have measured both with MTP: on two

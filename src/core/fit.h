@@ -19,22 +19,38 @@ struct FitPlan {
     size_t need(int n_ctx, int n_slots) const;
     int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
 };
+// One context position across a set of blocks: the K/V rows each block caches, plus the indexer key each block keeps.
+struct CacheCharge {
+    size_t kv = 0, indexer = 0;
+    size_t total() const { return kv + indexer; }
+};
+CacheCharge cache_charge(int n_blocks, int kv_elements_per_block, int indexer_elements_per_block, int bytes_per_element);
+
+// Resolve the Qwen KV format before choosing an engine, estimating memory or loading weights.
+// As in the native loader, a nonzero format takes precedence over G9_KV.
+int qwen_kv_type(int kv_type);
 
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
-FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path = "");
+// kv_type: 0 = f16, 1 = q8_0, 2 = tq4 (bool kv_q8 converts implicitly to 0/1)
+FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path = "",
+                 int n_ctx = 0);
 
 // fit_qwen_part's figures without the card (free / total 0): no GPU needed (g9-info --fit)
-FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                     int lo, int hi, bool head, const GGUFFile * opened_head = nullptr);
+FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
+                     int lo, int hi, bool head, const GGUFFile * opened_head = nullptr, int n_ctx = 0, int ts_rank = -1);
+// n_ctx: the context asked for, when the user gave one (a short one keeps the KV of G9_KV_HOST on the card); ts_rank 0 / 1: that
+// card of the tensor split G9_TSPLIT=a,b (half of each tensor ts_slice cuts, rank 1 without the lm head)
 
 // one card of a layer split: trunk layers [lo, hi), head: the embeddings, output and MTP block; dev: the card (-1: current)
-FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                      int lo, int hi, bool head, int dev);
+FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
+                      int lo, int hi, bool head, int dev, int n_ctx = 0);
 
 // fit_ctx(fit_qwen(...)), or with G9_SPLIT=far,home[:K] both cards of the layer split (no K: picks the K that fits the
-// most context and writes it back into G9_SPLIT for the model constructor)
+// most context and writes it back into G9_SPLIT for the model constructor), or with G9_TSPLIT=a,b both cards of the tensor split
+// (G9_FIT_TSPLIT=0: the whole model on one card, the bound up to 2.2.3)
+extern size_t fit_left;    // VRAM the last fit found free beyond what the model will need at its context (SIZE_MAX: no fit was made); embed.hip grows into it
 extern size_t fit_extra;   // VRAM fit_qwen_ctx keeps free on one card for what is loaded beside the model (the DFlash2 drafter)
-int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv_type, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
 
 // Inkling: n_ubatch the prefill chunk (InkOptions), ckpt the checkpoints kept in VRAM (g9-server), kv_q8 the q8_0 KV
@@ -48,9 +64,12 @@ FitPlan fit_flint(const GGUFFile & f, const FlintConfig & c, int n_ubatch, int c
 // Muse Glimmer (glimmer.hip). chunk: the prefill chunk (GlimmerOptions::prefill_chunk), n_taps: DFlash2 feature taps (0: none).
 // rank -1: one card; 0 / 1: that rank of the tensor split G9_TSPLIT=a,b (half of each tensor glimmer_ts_slice cuts, rank 1
 // without the lm head). No card needed (free / total 0).
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank);
-// fit_ctx over one card, or with G9_TSPLIT=a,b over both ranks (the card with the least room decides)
-int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path);
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank, int kv_mode = 0);   // kv_mode: GlimmerKvMode
+// fit_ctx over one card, or with G9_TSPLIT=a,b over both ranks (the card with the least room decides). n_slots (g9-server
+// --slots): sequences, each its own KV cache (FitPlan::per_token a context token of the global layers, per_slot the
+// sliding-window rings); the caller counts the drafter's context of each in fit_extra
+int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path,
+                    int n_slots = 1, int kv_mode = 0);
 
 // The context to run with. ctx_given: the user passed --ctx (then too big is an error; the default is lowered to
 // what fits, with a note). Throws std::runtime_error with a readable message when nothing fits.

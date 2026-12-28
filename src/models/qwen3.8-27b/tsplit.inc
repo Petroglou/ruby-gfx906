@@ -45,7 +45,7 @@ struct TsComm {
     int dev[2] = {0, 1};
     float * buf[2] = {};      // host pointers: 2 slots of TS_FLOATS a rank
     int * flags = nullptr;    // [rank][slot][TS_NB] x TS_FS
-    int * err = nullptr;
+    int * err = nullptr;      // ts_wait.h: TS_ERR ints a rank
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
     int * dflags[2] = {};
     int * dfl[2][2] = {};     // [card of rank r][flags of rank q], slot 0 (rs_p2p.inc may move rank B's into A's VRAM)
@@ -74,9 +74,9 @@ struct TsComm {
         }
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * TS_FLOATS * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
-        G9_CK(hipHostMalloc((void **) &err, 64, fl));
+        G9_CK(hipHostMalloc((void **) &err, 2 * TS_ERR * 4, fl));
         memset(flags, 0, FLAG_INTS * 4);
-        *err = 0;
+        memset(err, 0, 2 * TS_ERR * 4);
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipSetDevice(dev[r]));
             for (int q = 0; q < 2; ++q) G9_CK(hipHostGetDevicePointer((void **) &dbuf[r][q], buf[q], 0));
@@ -87,6 +87,7 @@ struct TsComm {
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
             for (int q = 0; q < 2; ++q) dfl[r][q] = dflags[r] + (size_t) q * 2 * TS_NB * TS_FS;
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
+            derr[r] += r * TS_ERR;
             G9_CK(hipMalloc((void **) &stg[r], 2 * TS_FLOATS * 4));
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
@@ -118,10 +119,10 @@ struct TsComm {
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
     void check() const {
-        if (*(volatile int *) err) {
-            fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
-            abort();
-        }
+        int e[2 * TS_ERR];
+        for (int i = 0; i < 2 * TS_ERR; ++i) e[i] = ((volatile int *) err)[i];
+        const std::string why = ts_wait_error(e, dev);
+        if (!why.empty()) { fprintf(stderr, "g9: tensor split: %s\n", why.c_str()); abort(); }
     }
 };
 #include "rs_p2p.inc"   // G9_RS_P2P
@@ -230,7 +231,6 @@ private:
 };
 
 // the row split's cut (G9_RSPLIT): the heads' input rows, the trunk's routed experts' and the lm head's output rows
-static TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t);
 static bool rs_mtp_cut(const QwenConfig & c, const TensorInfo & t);   // rs_mtp.inc
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
@@ -258,50 +258,4 @@ struct TsGroup {
     TsGroup(int a, int b) : comm(a, b) {}
 };
 
-// the half-width config of a rank; throws when a dimension does not halve
-static QwenConfig ts_config(const QwenConfig & c0) {
-    QwenConfig c = c0;
-    auto half = [](int & v, const char * what) {
-        if (v % 2) throw std::runtime_error(std::string("tensor split: odd ") + what + " (" + std::to_string(v) + ")");
-        v /= 2;
-    };
-    half(c.n_head, "attention head count");
-    half(c.n_head_kv, "KV head count");
-    half(c.ssm_k_heads, "GDN k head count");
-    half(c.ssm_v_heads, "GDN v head count");
-    half(c.ssm_inner, "GDN inner size");
-    half(c.n_ff, "feed-forward width");
-    if (c.moe) {
-        half(c.expert_ff, "expert width");
-        half(c.shexp_ff, "shared expert width");
-        if (c.expert_ff % 256 || c.shexp_ff % 256) throw std::runtime_error("tensor split: half expert width % 256");
-    } else if (c.n_ff % 256) throw std::runtime_error("tensor split: half feed-forward width % 256");
-    if (c.n_head < 1 || c.n_head_kv < 1) throw std::runtime_error("tensor split: no attention head left");
-    return c;
-}
-
-// the cut of tensor t (full config c): dim 1 rows, dim 0 row elements; every `chunk` of them is halved. dim -1: mirrored
-static TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t) {
-    if (t.name.rfind("blk.", 0) != 0) return {};
-    const size_t dot = t.name.find('.', 4);
-    if (dot == std::string::npos) return {};
-    const int il = std::stoi(t.name.substr(4));
-    const std::string n = t.name.substr(dot + 1);
-    const int64_t hd = c.head_dim, kd = c.key_dim(), hk = c.ssm_k_heads;
-    if (n == "attn_q.weight") return {1, 2 * c.n_head * hd};
-    if (n == "attn_k.weight" || n == "attn_v.weight") return {1, c.n_head_kv * hd};
-    if (n == "attn_output.weight") return {0, c.n_head * hd};
-    if (c.is_recr[il]) {
-        if (n == "attn_qkv_gate.weight" || n == "attn_qkv.weight" || n == "attn_gate.weight" || n == "ssm_conv1d.weight") return {1, kd};
-        if (n == "ssm_beta_alpha.weight" || n == "ssm_beta.weight" || n == "ssm_alpha.weight") return {1, hk};
-        if (n == "ssm_dt.bias" || n == "ssm_a") return {0, hk};
-        if (n == "ssm_out.weight") return {0, kd};
-    }
-    for (const char * s : {"ffn_gate.weight", "ffn_up.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_gate_shexp.weight",
-                           "ffn_up_shexp.weight"})
-        if (n == s) return {1, t.ne[1]};
-    if (n == "ffn_gate_up_exps.weight") return {1, c.expert_ff};
-    for (const char * s : {"ffn_down.weight", "ffn_down_exps.weight", "ffn_down_shexp.weight"})
-        if (n == s) return {0, t.ne[0]};
-    return {};
-}
+// ts_config, ts_slice: tsplit_cut.h (the fit check uses them too)

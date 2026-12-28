@@ -7,11 +7,14 @@
   ruby list                local models, what fits these GPUs, and what `ruby pull` would pick
   ruby add NAME FILE [...] record a GGUF of your own (a fine-tune) so `ruby serve` can serve it
   ruby serve [--port P]    one OpenAI-compatible endpoint for every recorded model (see ruby_router.py)
+  ruby catalog | inspect | configure | doctor | client | bench | top | transcript | profile
+                           the tools in ruby_kit/ (docs/utilities.md)
 
 Models folder: --models-dir, else $RUBY_MODELS, else /models (in the image), else ~/models.
 Docs: docs/models.md.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -19,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -267,15 +271,21 @@ def usable_gb(card):
 # ----------------------------------------------------------------------------------------------------------- VRAM estimate
 
 def kv_gb(vram, ctx, kv):
-    return ctx * vram["kv_kib"] * 1024 * (0.53 if kv == "q8_0" else 1.0) / GB
+    # GGUF fits already use the actual TQ4 layout. The 0.265 factor only
+    # decodes planner.registry_vram's stored fit, with slots already included.
+    # A manifest or generic estimate has no TQ4 measurement to discount.
+    scale = {"q8_0": 0.53, "tq4": 0.265 if vram.get("fit") else 1.0}.get(kv, 1.0)
+    return ctx * vram["kv_kib"] * 1024 * scale / GB
 
 
-def need_gb(vram, ctx, kv, split=False):
+def need_gb(vram, ctx, kv, split=False, slots=1):
     """estimated VRAM a card for a model at a context (split: each of the two cards). From the fit check's numbers in
-    the manifest; an estimate, the engine's own fit check decides."""
+    the manifest; an estimate, the engine's own fit check decides. Every slot has a KV cache for the whole context;
+    figures marked "fit" (`ruby configure`) count their slots already."""
+    cache = kv_gb(vram, ctx, kv) * (1 if vram.get("fit") else max(1, slots or 1))
     if split:
-        return vram["weights_gb"] / 2 + vram["buffers_gb"] + kv_gb(vram, ctx, kv) / 2 + 0.3
-    return vram["weights_gb"] + vram["buffers_gb"] + kv_gb(vram, ctx, kv) + 0.3
+        return vram["weights_gb"] / 2 + vram["buffers_gb"] + cache / 2 + 0.3
+    return vram["weights_gb"] + vram["buffers_gb"] + cache + 0.3
 
 
 def max_ctx_est(vram, cap_gb, kv, split=False):
@@ -317,12 +327,62 @@ def load_registry(path):
     return r
 
 
+@contextlib.contextmanager
+def registry_lock(path):
+    """one writer of the registry at a time, across processes and containers that share the folder. Hold it for a reload, one
+    change and the save; never during a download or a question."""
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # read-only where that is enough to lock: the file may belong to root (a container made it)
+    fd = os.open(path + ".lock", (os.O_RDWR if os.name == "nt" else os.O_RDONLY) | os.O_CREAT, 0o644)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:                      # LK_LOCK gives up after 10 tries, one a second
+                    continue
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as e:
+                raise OSError(e.errno, "this folder does not support file locks, so Ruby cannot change the model list safely "
+                                       "(RUBY_REGISTRY can name a file on another disk)", path) from None
+        yield
+    finally:
+        os.close(fd)                                 # releases the lock
+
+
 def save_registry(path, reg):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(reg, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    """replace the registry in one step. Callers hold registry_lock."""
+    path = os.path.realpath(path)
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".ruby-models-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(reg, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name == "posix":
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def update_registry(path, change):
+    """apply change(registry) to the file as it is now, so another command's entries stay. Returns the new registry."""
+    with registry_lock(path):
+        reg = load_registry(path)
+        change(reg)
+        save_registry(path, reg)
+    return reg
 
 
 def model_path(mdir, p):
@@ -435,15 +495,19 @@ def entry_mtp(e):
     """the --mtp value for a chat entry. A `ruby pull` entry's mtp 1 is the old default (2.0 to 2.1.2 recorded 1 for every
     model without the separate head file): served as auto, as the Docker image does, so a head file in the folder gets
     its own depth and Qwen4 gets depth 2 with the speculation controller instead of a fixed 1. RUBY_MTP_AUTO=0: as
-    recorded. A number given with `ruby add --mtp N` is kept."""
+    recorded. Explicit depths from `ruby add --mtp N` and imported profiles are kept."""
     m = e.get("mtp", 1)
-    if m == 1 and e.get("source") != "added" and switch("RUBY_MTP_AUTO"):
+    if m == 1 and e.get("source") not in ("added", "profile") and switch("RUBY_MTP_AUTO"):
         return "auto"
     return m
 
 
 EMBED_FLAG = {"embed": "--embed", "rerank": "--rerank"}
 KIND = {"embed": "embedding", "rerank": "rerank"}     # g9-server's /v1/models meta.kind
+
+
+def explicit_mtp_arg(args):
+    return any(arg == "--mtp-file" or arg.startswith("--mtp-file=") for arg in args)
 
 
 def server_args(e, mdir, host="0.0.0.0", port=8080):
@@ -458,17 +522,44 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
     a = [model_path(mdir, e["file"]), "--host", host, "--port", str(port), "--mtp", str(entry_mtp(e))]
     if e.get("ctx"):
         a += ["--ctx", str(e["ctx"])]
-    if e.get("kv") == "q8_0":
-        a += ["--kv", "q8_0"]
+    if e.get("kv") in ("q8_0", "tq4"):
+        a += ["--kv", e["kv"]]
     if e.get("slots", 1) > 1:
         a += ["--slots", str(e["slots"])]
     if e.get("mmproj"):
         a += ["--mmproj", model_path(mdir, e["mmproj"])]
-    a += [str(x) for x in e.get("args", [])]
+    extra = [str(x) for x in e.get("args", [])]
+    if e.get("mtp_file") and not explicit_mtp_arg(extra):
+        a += ["--mtp-file", model_path(mdir, e["mtp_file"])]
+    a += extra
     env = dict(e.get("env", {}))
     if e.get("split"):
-        env.setdefault("G9_SPLIT", "1,0")
+        layer_split(env)
     return a, env
+
+
+def layer_split(env):
+    """a two-card model's order of cards, unless the entry asks for the tensor or row split (the engine takes one of the three)"""
+    if not any(str(env.get(k) or "0") != "0" for k in ("G9_TSPLIT", "G9_RSPLIT")):
+        env.setdefault("G9_SPLIT", "1,0")
+
+
+def docker_mtp_file(mdir, host_dir, head):
+    """Translate a local head to the mount. ARGS itself cannot quote whitespace."""
+    root = os.path.realpath(mdir)
+    path = os.path.realpath(model_path(mdir, head))
+    if os.path.commonpath((root, path)) != root or not os.path.isfile(path):
+        raise ValueError("The MTP head must be a file inside the mounted models directory. Use the native launch for this path.")
+    relative = os.path.relpath(path, root).replace(os.sep, "/")
+    if ":" in mdir or any(ord(char) < 32 for char in mdir + relative):
+        raise ValueError("The models directory or MTP head path cannot be rendered as a Docker mount. Use the native launch.")
+    if any(char.isspace() for char in relative):
+        if ":" in relative:
+            raise ValueError("Docker cannot bind this MTP head path. Use the native launch.")
+        container_path = "/ruby-mtp-head.gguf"
+        mount = host_dir + "/" + shlex.quote(relative + ":" + container_path + ":ro")
+        return container_path, " -v " + mount
+    return "/models/" + relative, ""
 
 
 def docker_command(e, name, mdir="/models", devs=None):
@@ -489,7 +580,7 @@ def docker_command(e, name, mdir="/models", devs=None):
 
     env = dict(e.get("env", {}))
     if e.get("split"):
-        env.setdefault("G9_SPLIT", "1,0")
+        layer_split(env)
     if devs:
         env.setdefault("HIP_VISIBLE_DEVICES", devs)
     pin = any(str(env.get(k, "0")) not in ("0", "") for k in ("G9_KV_HOST", "G9_PLE_LOCK"))
@@ -500,11 +591,16 @@ def docker_command(e, name, mdir="/models", devs=None):
         return (s + " %s \\\n  g9-server %s %s --host 0.0.0.0 --port 8080%s"
                 % (IMAGE, EMBED_FLAG[e["type"]], q("/models/" + rel(e["file"]) if not os.path.isabs(rel(e["file"])) else e["file"]),
                    " --embed-ctx %d" % e["embed_ctx"] if e.get("embed_ctx") else ""))
+    extra = [str(arg) for arg in e.get("args", [])]
+    if e.get("mtp_file") and not explicit_mtp_arg(extra):
+        head, mount = docker_mtp_file(mdir, host_dir, e["mtp_file"])
+        s += mount
+        extra += ["--mtp-file", head]
     s += " -e MODEL=%s" % q(rel(e["file"]))
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
-    if e.get("kv") == "q8_0":
-        s += " -e KV=q8_0"
+    if e.get("kv") in ("q8_0", "tq4"):
+        s += " -e KV=" + e["kv"]
     s += " -e MTP=%s" % entry_mtp(e)               # printed even when auto (the image default), as in 2.1.2
     if e.get("slots", 1) > 1:
         s += " -e SLOTS=%d" % e["slots"]
@@ -512,8 +608,8 @@ def docker_command(e, name, mdir="/models", devs=None):
         s += " \\\n  -e MMPROJ=%s" % q(rel(e["mmproj"]))
     if env:
         s += " \\\n " + "".join(" -e %s=%s" % (k, q(str(v))) for k, v in env.items())
-    if e.get("args"):
-        s += " -e ARGS=%s" % q(" ".join(str(x) for x in e["args"]))
+    if extra:
+        s += " -e ARGS=%s" % q(" ".join(extra))
     s += " -e ALIAS=%s %s" % (q(name), IMAGE)
     return s
 
@@ -523,11 +619,13 @@ def docker_command_212(e, name):
         f = e["file"] if os.path.isabs(e["file"]) else "/models/" + e["file"]
         return (DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models %s \\\n  g9-server %s %s --host 0.0.0.0 --port 8080%s"
                 % (IMAGE, EMBED_FLAG[e["type"]], f, " --embed-ctx %d" % e["embed_ctx"] if e.get("embed_ctx") else ""))
+    if e.get("mtp_file"):
+        raise ValueError("Enable RUBY_DOCKER_CMD to render an explicit MTP head for Docker, or use the native launch.")
     s = DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models -e MODEL=%s" % e["file"]
     if e.get("ctx"):
         s += " -e CTX=%d" % e["ctx"]
-    if e.get("kv") == "q8_0":
-        s += " -e KV=q8_0"
+    if e.get("kv") in ("q8_0", "tq4"):
+        s += " -e KV=" + e["kv"]
     if e.get("mtp", 1) != 1:
         s += " -e MTP=%s" % e.get("mtp", 1)
     if e.get("mmproj"):
@@ -676,7 +774,7 @@ def print_plan(p, mdir, reg):
     print("Model: %s %s (picked for %s GB cards; this machine: %s)" % (
         p["title"], p["quant"], p["tier"].replace("x", " x "), p["machine_tier"].replace("x", " x ")))
     print("  why: " + p["why"])
-    print("  speed on one MI50 32 GB: " + p["qd"].get("speed", "?"))
+    print("  speed on one MI50 32 GB (Ruby 2.2.2, 150 W): " + {"-": "not measured"}.get(p["qd"].get("speed", "-"), p["qd"].get("speed")))
     if p["type"] != "chat":
         print("  type: %s model (g9-server --%s; /v1/%s)" % (KIND[p["type"]], p["type"], "embeddings" if p["type"] == "embed" else "rerank"))
         print("  layout: one card (card %d); small, so ruby serve keeps it beside a chat model" % p["cards"][0])
@@ -694,7 +792,7 @@ def print_plan(p, mdir, reg):
         print("  context: up to %d tokens, lowered by the fit check to what fits (%s KV cache; estimate: about %dK)" % (
             AUTO_CTX, p["kv"], min(AUTO_CTX, p["max_ctx"]) // 1024))
     if p["type"] == "chat":
-        print("  slots: 1 (%s)" % ("SLOTS=2..%d decodes that many requests together; they split the context" % p["slots_max"]
+        print("  slots: 1 (%s)" % ("SLOTS=2..%d decodes that many requests together, each with the full context" % p["slots_max"]
                                    if p["slots_max"] > 1 else "this model decodes one request at a time"))
         print("  MTP: %s" % (("auto (lossless speculative decoding; g9-server sets depth and gap for the head file)" if p.get("mtp_head")
                               else "auto (lossless speculative decoding at g9-server's depth for this model)")
@@ -742,11 +840,17 @@ def print_command(e, name, mdir, cards=None, idx=None):
         if d:
             env.setdefault("HIP_VISIBLE_DEVICES", d)
     print("Server (Docker):")
-    print("  " + (docker_command(e, name, mdir, devices_env(cards, idx) if cards and idx else None) if fixed
-                  else docker_command_212(e, name)).replace("\n", "\n  "))
+    try:
+        command = docker_command(e, name, mdir, devices_env(cards, idx) if fixed and cards and idx else None)
+    except ValueError as error:
+        print("  " + str(error))
+    else:
+        print("  " + command.replace("\n", "\n  "))
     print("Server (native build%s):" % (", this machine only: add --host 0.0.0.0 --api-key KEY for others" if fixed else ""))
-    print("  " + " ".join(["%s=%s" % kv for kv in env.items()] + ["g9-server"] + a +
-                          (["--alias", name] if e.get("type", "chat") == "chat" else [])))
+    native = ["g9-server", *a]
+    if e.get("type", "chat") == "chat":
+        native += ["--alias", name]
+    print("  " + " ".join([key + "=" + shlex.quote(str(value)) for key, value in env.items()] + [shlex.join(native)]))
     if e.get("type", "chat") != "chat":
         print("  (or beside a chat model: g9-server CHAT.gguf ... %s %s)" % (EMBED_FLAG[e["type"]], model_path(mdir, e["file"])))
     print("Several models on one endpoint: ruby serve (serves every model in %s)" % "ruby-models.json")
@@ -841,10 +945,9 @@ def cmd_pull(args):
                     continue
                 die(str(ex))
         stt = os.stat(dest)
-        reg["verified"][f["name"]] = {"size": stt.st_size, "mtime": int(stt.st_mtime), "sha256": f["sha256"]}
-        save_registry(rpath, reg)
-    reg["models"][name] = e
-    save_registry(rpath, reg)
+        seen = {"size": stt.st_size, "mtime": int(stt.st_mtime), "sha256": f["sha256"]}
+        reg = update_registry(rpath, lambda r, n=f["name"]: r["verified"].update({n: seen}))
+    update_registry(rpath, lambda r: r["models"].update({name: e}))
     print("Ready: %s, recorded as %r in %s" % (p["title"], name, rpath))
     print_command(e, name, mdir, cards, p["cards"])
     return 0
@@ -905,7 +1008,7 @@ def cmd_add(args):
     man = load_manifest()
     mdir = models_dir(args.models_dir)
     rpath = registry_path(mdir, args.registry)
-    reg = load_registry(rpath)
+    load_registry(rpath)                             # a damaged file is reported before anything else
     p = model_path(mdir, args.file)
     if not os.path.isfile(p):
         die("%s not found" % p)
@@ -925,8 +1028,7 @@ def cmd_add(args):
              "embed_ctx": args.embed_ctx or args.ctx, "vram": vram, "files": [args.file], "source": "added"}
         if args.env:
             e["env"] = dict(x.split("=", 1) for x in args.env)
-        reg["models"][args.name] = e
-        save_registry(rpath, reg)
+        update_registry(rpath, lambda r: r["models"].update({args.name: e}))
         print("Recorded %r (%s model %s) in %s" % (args.name, KIND[typ], args.file, rpath))
         print_command(e, args.name, mdir)
         return 0
@@ -939,8 +1041,7 @@ def cmd_add(args):
          "split": args.split, "vram": vram, "files": [args.file] + ([args.mmproj] if args.mmproj else []), "source": "added"}
     if args.env:
         e["env"] = dict(x.split("=", 1) for x in args.env)
-    reg["models"][args.name] = e
-    save_registry(rpath, reg)
+    update_registry(rpath, lambda r: r["models"].update({args.name: e}))
     print("Recorded %r (%s) in %s%s" % (args.name, args.file, rpath, " (VRAM need estimated from the file size)" if vram.get("estimate") else ""))
     print_command(e, args.name, mdir)
     return 0
@@ -949,11 +1050,13 @@ def cmd_add(args):
 def cmd_remove(args):
     mdir = models_dir(args.models_dir)
     rpath = registry_path(mdir, args.registry)
-    reg = load_registry(rpath)
-    if args.name not in reg["models"]:
-        die("%r is not recorded in %s" % (args.name, rpath))
-    del reg["models"][args.name]
-    save_registry(rpath, reg)
+
+
+    def drop(reg):
+        if args.name not in reg["models"]:
+            die("%r is not recorded in %s" % (args.name, rpath))
+        del reg["models"][args.name]
+    update_registry(rpath, drop)
     print("Removed %r from %s (the files stay in %s)" % (args.name, rpath, mdir))
     return 0
 
@@ -963,8 +1066,9 @@ def main(argv=None):
         sys.stdout.reconfigure(line_buffering=True)   # keep the plan and the progress lines in order in a log
     except (AttributeError, ValueError):
         pass
-    ap = argparse.ArgumentParser(prog="ruby", description="Ruby model management: pull, list, add, remove, serve")
-    sub = ap.add_subparsers(dest="cmd")
+    ap = argparse.ArgumentParser(prog="ruby", description="Ruby: models (pull, list, add, remove, serve) and tools")
+    ap.add_argument("--version", action="version", version="Ruby " + os.environ.get("RUBY_VERSION", "2.2.4"))
+    sub = ap.add_subparsers(dest="cmd", metavar="COMMAND")
 
     def common(p):
         p.add_argument("--models-dir", help="models folder (default $RUBY_MODELS, /models, ~/models)")
@@ -1010,7 +1114,16 @@ def main(argv=None):
     p.add_argument("--preload", action="append", default=[], help="load this model at start (repeatable)")
     p.add_argument("--idle-unload", type=float, default=float(os.environ.get("RUBY_IDLE_UNLOAD_MIN", "0")),
                    help="unload a model idle this many minutes (default 0: only when the VRAM is needed)")
+    p.add_argument("--console-port", type=int, default=0, help="optional authenticated loopback web console port")
     p.add_argument("--server-bin", default=os.environ.get("RUBY_SERVER_BIN", "g9-server"))
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:                                              # the tools (docs/utilities.md); the commands above work without them
+        import ruby_kit
+        ruby_kit.add_commands(sub, common)
+    except ImportError as e:
+        ruby_kit = None
+        ap.epilog = "inspect, configure, doctor and the other tools are not installed (%s)" % e
     a = ap.parse_args(argv)
     if a.cmd == "pull":
         return cmd_pull(a)
@@ -1021,9 +1134,10 @@ def main(argv=None):
     if a.cmd == "remove":
         return cmd_remove(a)
     if a.cmd == "serve":
-        sys.path.insert(0, HERE)
         import ruby_router
         return ruby_router.serve(a)
+    if a.cmd:
+        return ruby_kit.run(a, sys.modules[__name__])
     ap.print_help()
     return 0
 

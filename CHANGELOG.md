@@ -1,5 +1,202 @@
 # Changelog
 
+## 2.2.4
+
+[Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.4) · [All the docs](docs/README.md)
+
+### Two new models
+
+Text, one chat, on one 32 GB card. Both keep the chat between turns, call tools and follow JSON schemas. Thanks to akashskypatel for the engines.
+
+- [NemoChonk Nano 95B-A7B](models/nemochonk/README.md), with its MTP head ([#112](https://github.com/G0ldd1/ruby-gfx906/pull/112)).
+- [Nemotron-Labs-Cascade-3 30B-A3B](models/nemotron-cascade3/README.md) ([#111](https://github.com/G0ldd1/ruby-gfx906/pull/111)).
+- `ruby plan`, `ruby inspect` and `g9-info --fit` know both.
+
+### Faster Qwen4
+
+Faster kernels, and less work before a prompt is read. The replies stay the same. Thanks to Bram Mittendorff ([@pescheck-bram](https://github.com/pescheck-bram)) for [#119](https://github.com/G0ldd1/ruby-gfx906/pull/119).
+
+- Prompts are read 18 to 20 % faster than in 2.2.3 (UD-Q4_K_XL on one MI50, 2,048 and 8,192 tokens, and 2,048 more at 32,768). Replies in long chats are a little faster.
+- A follow-up in a long chat starts sooner: only the new part is turned into tokens (`G9_TOK_CACHE`), the place where the system prompt ends is remembered (`G9_SYS_CACHE`), and the chat template runs twice a request instead of three times.
+- An edited last reply no longer copies the whole old chat to RAM first (`G9_ARCH_TAIL`).
+- Each part has [its own switch](docs/env.md).
+
+### Web console and `ruby serve`
+
+- **A dashboard in the browser**, off by default: `ruby serve --console-port 8090`. Models, requests, speeds, cards, a playground, planning and checks. Changes need a separate admin key. [Guide](docs/console.md)
+- **Switching models** at one address, with the old one restored if the new one fails, a request queue, and recovery after a crash. [Settings](docs/router.md)
+- Unloading several models pauses requests once, and waits until the memory is really back.
+- The queue limit no longer counts the time a model takes to load. Load and unload need a model name.
+- With the console or an admin key on, the older load and unload addresses need the admin key too.
+- Large requests are dropped from the router's memory while the reply runs.
+- A model with a tensor or row split is no longer given the layer split as well, which kept it from starting.
+
+### Server
+
+- `docker stop` and Ctrl-C let running replies finish for `G9_STOP_WAIT` seconds (8), then end the rest with an error.
+- `/health` answers 503 when a running request makes no progress for `G9_HEALTH_STALL` seconds (300), and while the server stops.
+- More than `G9_QUEUE_MAX` (256) waiting requests are refused with `Retry-After`.
+- `n` above 1 and `logit_bias` give an error instead of being ignored.
+- A `strict` JSON schema that can't be enforced gives an error before the reply starts. A `minLength` or `minItems` over 2000 is enforced.
+- `/infill`, `/fim/completions` and `/v1/fim/completions` for editors. [Guide](docs/fim.md)
+- The loader checks a GGUF byte by byte before it uses it, and refuses a card the kernels weren't built for. Thanks to akashskypatel for [#113](https://github.com/G0ldd1/ruby-gfx906/pull/113) and [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114).
+- Errors carry a request ID. A reply that isn't streamed is no longer copied at every token.
+- `G9_TOOL_CHECKPOINT=1` covers ordinary chats on Qwen3.5 and Qwen3.8 too, not only requests with tools. Off by default.
+
+### Fixed
+
+From a check of the whole code. Most of these bugs are in 2.2.3 too.
+
+- A reply that isn't streamed ends when its client leaves, on every model. It used to run to its end.
+- A reply cut off inside a tool call no longer repeats its thinking in the answer, when it isn't streamed.
+- `tool_choice: "required"` without a tool that can be called gives an error instead of an endless or empty reply.
+- Tool calls that a grammar forces keep to it when every likely token is refused. With a `seed`, such a reply can differ from 2.2.3's. `G9_GRAMMAR_FULL=0` goes back.
+- A JSON answer that contains `</parameter>` keeps its schema.
+- The last prompt that fits still gets a token. Longer ones are refused.
+- Stop texts that overlap end a Flint or Glimmer reply at the first one.
+- `--chat-template` with a name Ruby doesn't know is refused at start. Glimmer uses `--chat-template-kwargs`.
+- An engine plug-in that dies no longer takes the server with it.
+- Memory checks before loading count an adapter, each card of a tensor split, checkpoints kept in VRAM (`G9_GL_CKPT_VRAM`) and a host KV cache that a short context doesn't use.
+- Embeddings beside a chat model: a text that doesn't fit gets an error. It could take the chat model's memory, and the next long chat ended the server.
+- Split models: a missing part no longer shifts the parts after it, a moved n-gram table opens (`G9_PLE`), and the tokenizer needs only the first file.
+- An adapter that changes only one of a layer's two gate matrices works.
+- `--cards` with `G9_RSPLIT` is refused at start. Inkling with `--kv tq4` reports the 8-bit cache it uses. `--dflash` without drafting isn't loaded.
+- `G9_R23_KARG=1` works on systems that refused it with "invalid argument", and `g9-gen --pp` counts its prompt in the context. Thanks to pescheck-bram for both reports ([#118](https://github.com/G0ldd1/ruby-gfx906/issues/118)).
+- `g9-gen` fills the context to its end with drafting on, and checks images against it first.
+- `ruby pull` and `ruby add` at the same time no longer lose each other's models, and names that differ only in capitals stay apart.
+- `ruby configure` and `ruby plan` refuse a context outside 4,096 to 4,194,304, and count a full card as full.
+- Prefill kernels are kept apart by weight format when their code is loaded ahead.
+- `g9-gen`, `g9-kld` and the other tools end with a message on a file they can't run. They used to crash.
+- The image reports its real version and commit.
+- Loading pins 64 MiB of RAM instead of a buffer as large as the largest matrix (`G9_LOAD_STAGE_MB`).
+
+### Ruby-Harness
+
+- Each project has its own chats and its own search index.
+- A reply you stop isn't saved, and its tool calls don't run. Nor do those of a reply that was cut off at its length limit.
+- An empty spreadsheet cell keeps its column.
+- The search index is built again when the embedding model changes or the file is damaged.
+
+### Release checks
+
+- A check that crashed, stopped early or skipped a case can't pass any more. The tool test compares exactly the cases of its reference.
+- New from [#113](https://github.com/G0ldd1/ruby-gfx906/pull/113) by akashskypatel: made-up model files that have to be refused, a check of every layer kind, pinned accuracy records and a model test runner.
+- `tests/solo_server.py` tests the two new models through the server.
+
+### The `ruby` commands
+
+New: `update`, `library`, `compare`, `plan` and `--version`. `ruby top --all` watches every model, and `ruby doctor --support` writes a report without private data. [Guide](docs/utilities.md)
+
+### Docker image
+
+About 2 GB instead of 9.8 GB: Ubuntu, Ruby and the part of ROCm it loads, without compilers. It has a health check.
+
+### Muse Glimmer
+
+- Tool calls and JSON schemas are enforced, including `tool_choice` and `strict`, and a client can set how long the model thinks. Thanks to brabsmit for [#120](https://github.com/G0ldd1/ruby-gfx906/pull/120).
+- 8-bit KV cache, `--kv q8_0` and `--kv f16-q8_0`. Thanks to akashskypatel for [#108](https://github.com/G0ldd1/ruby-gfx906/pull/108).
+- DFlash-2 drafts only as far as the reply has room, with a compact body and head. Thanks to akashskypatel for [#110](https://github.com/G0ldd1/ruby-gfx906/pull/110).
+- Off by default: attention kernels for long contexts (`G9_GL_ATTN_V2=1`, brabsmit and randomdreft, [#121](https://github.com/G0ldd1/ruby-gfx906/pull/121)), a prompt start copied from another chat (`G9_GL_PREFIX_SHARE`, randomdreft, [#107](https://github.com/G0ldd1/ruby-gfx906/pull/107)), one image on two cards (`G9_VISION_DUAL=1`, brabsmit, [#106](https://github.com/G0ldd1/ruby-gfx906/pull/106)), and recorded GPU steps (`G9_GL_GRAPH=1`, akashskypatel, [#109](https://github.com/G0ldd1/ruby-gfx906/pull/109)). Also from #109: `G9_GL_IQ2_ROW` and `G9_GL_IQ3_LM_V4`, two memory layouts for the IQ2 and IQ3 files.
+
+### Also
+
+- `ruby configure` presets: chat, coding, agents, long and throughput.
+- Prompts with Q2_0 weights have a kernel, and reads of a few tokens can use fused ones (`G9_GEMM_SKINNY=1`, off by default). Thanks to akashskypatel for [#114](https://github.com/G0ldd1/ruby-gfx906/pull/114).
+- `g9-ggufscan` checks a GGUF without a card, and `g9-device` says whether a card is supported.
+- `G9_R23_KARG=1` and `G9_R23_CODE=1`, off by default: launch arguments in VRAM and kernel code loaded ahead. Thanks to aberthondeleo for [#65](https://github.com/G0ldd1/ruby-gfx906/pull/65).
+- `mv.hip` is split into 53 parts that compile side by side. Thanks to brabsmit for [#105](https://github.com/G0ldd1/ruby-gfx906/pull/105).
+- Chat templates: a sign after `else` is read correctly. Thanks to akashskypatel for [#112](https://github.com/G0ldd1/ruby-gfx906/pull/112).
+
+## 2.2.3
+
+[Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.3) · [All the docs](docs/README.md)
+
+### Apps and APIs
+
+- **OpenAI Responses API.** `POST /v1/responses` for Codex and the OpenAI SDKs, streamed or not, with function, custom and namespace tools, reasoning items and `text.format`. `/v1/responses/input_tokens` counts a request's tokens. Thanks to randomdreft for [#81](https://github.com/G0ldd1/ruby-gfx906/pull/81). [Fields and limits](docs/api.md#openai-responses-v1responses)
+- **Gemini API.** `generateContent`, `streamGenerateContent`, `countTokens` and the model list, with tools and thinking. [Guide](docs/gemini.md)
+- **Autocomplete in an editor.** `/v1/completions` with `suffix`, and Ollama's `/api/generate` with `suffix`. [Guide](docs/fim.md)
+- **Tools and JSON together.** With `tools` and a JSON schema in one request, as `codex exec --output-schema` sends, the reply is either tool calls or the JSON answer.
+- **Several tool calls.** `parallel_tool_calls` turns them on or off, and results that come back in another order are put in call order.
+- **`seed` on `/v1/messages`.** Thanks to urani-dev for [#87](https://github.com/G0ldd1/ruby-gfx906/pull/87).
+- **Your own chat template.** `--chat-template`, `--chat-template-file` and `--chat-template-kwargs`. Thanks to glock2how for [#95](https://github.com/G0ldd1/ruby-gfx906/pull/95). [Guide](docs/chat-templates.md)
+- **`timings.draft`** in each reply says how it was drafted.
+
+Off until you turn them on:
+
+- [Strict tool arguments](docs/strict-tools.md) with `G9_STRICT_TOOLS=1`, and [all calls or none](docs/tool-batches.md) with `G9_TOOL_BATCH=1`.
+- For the Responses API: [history](docs/responses-state.md) with `G9_RESPONSES_STATE=1`, [WebSocket](docs/responses-websocket.md) with `G9_RESPONSES_WS=1` and [compaction](docs/responses-compaction.md) with `G9_RESPONSES_COMPACT=1`.
+- [A prompt cache for each person](docs/prompt-cache.md) on a shared server, with an `X-Ruby-Session` header.
+- [Server status](docs/native-runtime.md) and the [model list](docs/model-management-api.md) as JSON under `/ruby/v1/`. They need an API key.
+
+### The `ruby` commands
+
+Nine new ones: `catalog`, `inspect`, `configure`, `doctor`, `client`, `bench`, `top`, `transcript` and `profile`. They need only Python and use no GPU. [Guide](docs/utilities.md)
+
+`ruby serve` counts every slot's KV cache when it works out how much memory a model needs, and shows each model's context size.
+
+### LoRA adapters
+
+For Qwen4-35B-A3B and Qwen3.8-27B, off until you name one. `--adapter` takes one GGUF and also works on two cards. `--lora` takes up to eight PEFT or GGUF adapters on one card. Thanks to glock2how for [#96](https://github.com/G0ldd1/ruby-gfx906/pull/96). [Guide](docs/adapters.md)
+
+### Qwen4 and Qwen3.8-27B
+
+On by default:
+
+| Setting | What it does | From |
+|---|---|---|
+| `G9_R27_HC` | Mixer rewritten for 1 to 3 columns | aberthondeleo, [#66](https://github.com/G0ldd1/ruby-gfx906/pull/66) |
+| `G9_R25_ASM` | Q6_K expert down projection in assembly | aberthondeleo, [#69](https://github.com/G0ldd1/ruby-gfx906/pull/69) |
+| `G9_Q6_EXACT` | The all-Q6_K experts fused, with the same output | aberthondeleo, [#76](https://github.com/G0ldd1/ruby-gfx906/pull/76) |
+| `G9_FAST` | The faster Qwen4 kernels cover five more files: UD-Q4_K_M, UD-IQ4_XS, UD-Q3_K_XL, UD-IQ3_XXS and UD-IQ2_M | |
+| `G9_FAST_SPLIT` | Most of those kernels on a layer split too | |
+| `G9_PIPE_MTP` | Layer split: MTP while several chats write | |
+| `G9_PNXT_A` | Layer split, one chat: the first card starts on the next drafts early. Same replies | urani-dev, [#86](https://github.com/G0ldd1/ruby-gfx906/discussions/86) |
+| `G9_PEN_MTP`, `G9_PEN_DRAFT` | MTP stays on for requests with penalties. Same replies | aberthondeleo, [#64](https://github.com/G0ldd1/ruby-gfx906/pull/64) |
+| `G9_RS_TAG` | Row split: a faster exchange between the cards | |
+| `G9_MMQK_SHARE`, `G9_GDN_SOPT`, `G9_MOE_DEV` | Prompt reading: each expert weight decoded once for more rows, a shorter recurrent scan, expert rows grouped on the card | |
+| `G9_MV_KQ` | Qwen3.8-27B: own readers for Q4_K and Q5_K matrices | |
+| `G9_LOOKUP_TRAIL` | Prompt lookup keeps copying after a changed line. The idea is from the [gfx900 fork](https://github.com/vega-bench/ruby-gfx900) | brabsmit |
+| `G9_DRAFT_SPECIAL` | MTP can draft special tokens such as `<tool_call>` when its vocabulary is cut. Same replies | |
+| `G9_MTP_FILL` | MTP skips work for tokens nobody drafts from. `0` runs the whole layer | |
+| `ROC_ACTIVE_WAIT_TIMEOUT` | Ruby waits for the card by polling for up to 2 ms. This keeps one CPU core busy while it writes. `0`: as in 2.2.2 | |
+
+Off by default, with the reason:
+
+- **`--kv tq4`** is a 4-bit KV cache, about a quarter the size of f16. It changes replies, so use it when you need a longer context. Thanks to glock2how for [#94](https://github.com/G0ldd1/ruby-gfx906/pull/94), which also adds [Q8 attention kernels, checked on `q8_0` and experimental on `tq4`, a combined expert kernel for UD-IQ4_XS, HIP graphs, an index for prompt lookup and n-gram loading past the page cache](docs/env.md#added-in-223-off-by-default).
+- **`G9_TOOL_CHECKPOINT=1`** lets Qwen3.5 and Qwen3.8 read only what is new after a tool call. The next reply can differ slightly, so it stays off.
+- **`G9_DRAFT_SHORTLIST=1`**, **`G9_QSA_TK=1`** and **`G9_PLE_PIPE=1`** are experiments that showed no steady gain. [Settings](docs/env.md)
+
+### Muse Glimmer
+
+- Going back to an earlier point in a chat no longer reads it all again, and `--chat-resume` works. Thanks to brabsmit for [#90](https://github.com/G0ldd1/ruby-gfx906/pull/90).
+- Images are read on the GPU when it has the room, else on the CPU (`G9_VISION_GPU=0`: always the CPU). Thanks to brabsmit for [#91](https://github.com/G0ldd1/ruby-gfx906/pull/91) and [#106](https://github.com/G0ldd1/ruby-gfx906/pull/106).
+- Better drafts from the prompt when it edits a file with line numbers ([#99](https://github.com/G0ldd1/ruby-gfx906/pull/99)), and a tool call that is cut off is no longer closed as if it were complete ([#98](https://github.com/G0ldd1/ruby-gfx906/pull/98)). Thanks to brabsmit.
+- `g9-kld` measures its accuracy. Thanks to brabsmit for [#89](https://github.com/G0ldd1/ruby-gfx906/pull/89).
+- A faster decode kernel, `G9_GL_W4_DOT4` ([#100](https://github.com/G0ldd1/ruby-gfx906/pull/100)), and draft lengths that adapt, `G9_GL_DRAFT_ADAPT` ([#101](https://github.com/G0ldd1/ruby-gfx906/pull/101)). Thanks to randomdreft.
+- Several chats at once with `--slots` ([#102](https://github.com/G0ldd1/ruby-gfx906/pull/102)), and prompts read as a pipeline on two cards with `G9_GL_PF_PIPE`, off by default because it takes about 4.8 GB more on each card ([#103](https://github.com/G0ldd1/ruby-gfx906/pull/103)). Thanks to randomdreft.
+- `G9_GL_BATCH_Q8_ATTN=1` lets several chats share a pass on files such as Q4_K_M. Off by default.
+
+### Inkling 2 Mini
+
+`G9_MMQ_K` reads K-quant and IQ3 prompts faster. On by default. Thanks to brabsmit for [#92](https://github.com/G0ldd1/ruby-gfx906/pull/92).
+
+### Fixes
+
+- **A stuck GPU wait ends with an error.** The waits between the blocks of a launch have a limit of 30 seconds (`G9_WAIT_LIMIT`). The message names the kernel.
+- **Two cards.** A timeout names the card and what it was waiting for, and an error clears both cards. Thanks to iskyun for reporting [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57).
+- **Qwen3.8-27B on a tensor split** stops reading a prompt when the client leaves.
+- **Muse Glimmer** checks an image's size before it decodes it, and one image no longer holds up the others. It also no longer keeps drafted text past the end of a reply. Both found by brabsmit.
+- **Chat template settings** sent as `null` count as not given, and a request can turn thinking off when the server has its own effort set.
+- **A long prompt** is no longer held up without end by shorter ones.
+- **Shorter pauses** when eight Qwen4 chats run at once.
+
+### For developers
+
+- [A plug-in point for engines](docs/engine-slot.md) written for one model file and one card. This release has none.
+- An engine can keep [its own generation loop](docs/engine-slot.md#an-engine-with-its-own-generation-loop), with drafting and rollback (`G9_ENGINE_LOOP=1`, off by default). Tested on the CPU only.
+- [A test server](tests/testbed) runs the whole HTTP API without a GPU.
+
 ## 2.2.2
 
 [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.2) · [Before and after, with settings](bench/2.2.2.md)

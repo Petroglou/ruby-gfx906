@@ -5,6 +5,8 @@
 // 3. the reply parser: reasoning / commentary / final / parallel ATEM tool calls, streaming split at every byte,
 //    partial tags, partial JSON, multi-byte UTF-8, truncation, monotone partial parses, render -> parse round trips
 // 4. effort mapping, image splice helpers
+// 5. the thinking budget (which channel the reply is in, when it is due, what closes it), grammar_release
+//    (the grammars themselves need llama.cpp's grammar engine: test_glimmer_api)
 #include "glimmer_chat.h"
 #include <cstdio>
 #include <cstring>
@@ -1209,6 +1211,79 @@ static ParseOptions tools_po() {
     return po;
 }
 
+static bool whole_json(const std::string & s) { return json::accept(s); }
+
+// A reply cut anywhere (max_tokens, an early <|eot|>) gives no call that could be run: arguments are valid JSON exactly
+// where the call's </atem:invoke> was read (what StreamGuard::unfinished_call and cut_in_call of g9-server test).
+static void test_truncation(const std::string & rich) {
+    // values that look like the end of a call, or of its JSON, before it is there
+    const std::string sly =
+        " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+        "<atem:parameter name=\"command\">cat > a.json <<'E'\n{\"a\": \"b\"}\"}\n\\\nE\n</atem:invoke </atem:function_calls></atem:parameter>\n"
+        "<atem:parameter name=\"timeout\">12345</atem:parameter>\n"
+        "<atem:parameter name=\"opts\">{\"x\": {\"y\": [1, 2]}}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    const std::string empty = " to=Read<|message|><atem:function_calls>\n<atem:invoke name=\"Read\">\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    const std::string close = "</atem:invoke>";
+    const ParseOptions po = tools_po();
+    const std::vector<std::pair<const char *, std::string>> texts = {{"rich", rich}, {"sly", sly}, {"no arguments", empty}};
+    for (auto & [name, t] : texts) {
+        size_t n_cut = 0, n_open = 0;
+        std::string why;
+        for (size_t L = 0; L <= t.size() && why.empty(); ++L) {
+            const std::string pre = t.substr(0, L);
+            size_t closed = 0;   // calls whose </atem:invoke> is in the prefix
+            for (size_t i = 0; (i = pre.find(close, i)) != std::string::npos; i += close.size()) ++closed;
+            // as it is; behind an early <|eot|> / <|eom|>. (A header and the delimiter with nothing between is a call without arguments.)
+            const bool in_header = L >= 11 && pre.compare(L - 11, 11, "<|message|>") == 0;
+            for (const char * end : {"", "<|eot|>", "<|eom|>"}) {
+                if (*end && in_header) continue;
+                for (const size_t step : {(size_t) 0, (size_t) 1, (size_t) 5}) {   // whole, or streamed
+                    const std::string s = pre + end;
+                    StreamParser sp(po);
+                    if (!step) sp.feed(s);
+                    else for (size_t i = 0; i < s.size(); i += step) sp.feed(s.substr(i, step));
+                    sp.finish();
+                    size_t ok = 0, open = 0;
+                    for (auto & c : sp.msg().tool_calls) {
+                        const bool j = whole_json(c.arguments);
+                        if (j != c.complete) why = "complete is " + std::to_string(c.complete) + " for " + c.arguments;
+                        (j ? ok : open) += 1;
+                    }
+                    if (ok != closed || open > 1) why = std::to_string(ok) + " whole calls (" + std::to_string(closed) + " closed, " + std::to_string(open) + " open)";
+                    if (!why.empty()) { why += " at byte " + std::to_string(L) + " + \"" + end + "\""; break; }
+                    ++n_cut; n_open += open;
+                }
+                if (!why.empty()) break;
+            }
+        }
+        CHECK(why.empty(), "cut anywhere, %s: %s", name, why.c_str());
+        CHECK(n_cut > 0 && n_open > 0, "cut anywhere, %s: %zu cuts, %zu with an open call", name, n_cut, n_open);
+        check_stream_everywhere((std::string("cut ") + name).c_str(), t.substr(0, t.rfind(close)), po);
+    }
+    {   // a missing </atem:parameter>: the closing tags are the value's text, the call is not whole
+        const Msg m = parse(" to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n<atem:parameter name=\"command\">rm -r a\n</atem:invoke>\n</atem:function_calls><|eot|>", po);
+        CHECK(m.tool_calls.size() == 1 && !m.tool_calls[0].complete && !whole_json(m.tool_calls[0].arguments), "no </atem:parameter>: not runnable");
+    }
+    {   // a cut before the call's name: open too, under the recipient's name; an unknown recipient's is text
+        const Msg m = parse(" to=Bash<|message|><atem:function_calls>\n<atem:inv", po);
+        CHECK(m.tool_calls.size() == 1 && m.tool_calls[0].name == "Bash" && m.tool_calls[0].arguments == "{", "cut in <atem:invoke");
+        const Msg n = parse(" to=nobody<|message|><atem:function_calls>\n<atem:inv", po);
+        CHECK(n.tool_calls.empty() && n.content == "<atem:function_calls>\n<atem:inv", "cut call to no tool: [%s]", n.content.c_str());
+    }
+    {   // a long argument in small pieces: linear (the re-parse of the whole reply a piece took minutes for this)
+        std::string big = " to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n<atem:parameter name=\"command\">";
+        for (int i = 0; i < 60000; ++i) big += "line \"" + std::to_string(i) + "\" < x\n";
+        big += "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        const auto t0 = std::chrono::steady_clock::now();
+        StreamParser sp(po);
+        size_t got = 0;
+        for (size_t i = 0; i < big.size(); i += 4) { const Delta d = sp.feed(big.substr(i, 4)); for (auto & c : d.tool_calls) got += c.arguments.size(); }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(sp.done() && sp.msg().tool_calls.size() == 1 && sp.msg().tool_calls[0].complete && got == sp.msg().tool_calls[0].arguments.size(), "a long call streams whole");
+        CHECK(s < 10, "%zu bytes in pieces of 4: %.2f s", big.size(), s);
+    }
+}
+
 static void test_parser() {
     printf("[parser] reasoning, commentary, final, ATEM tool calls, streaming\n");
     {   // reasoning + final
@@ -1283,17 +1358,18 @@ static void test_parser() {
         a.add(sp.feed("ot|>"));
         CHECK(a.content == "a < b " && sp.done() && sp.consumed() == strlen(" to=user<|message|>a < b <|eot|>"), "done");
     }
-    {   // the turn ends with the max_tokens cut: everything is flushed, an open call is closed
+    {   // the turn ends with the max_tokens cut: text is flushed, an open call stays open (its arguments are no JSON)
         const Msg m1 = parse(" to=self<|message|>thinking cut \xE6\x97", {});
         CHECK(m1.reasoning == "thinking cut \xEF\xBF\xBD", "cut reasoning, broken UTF-8 replaced: [%s]", m1.reasoning.c_str());
         const Msg m2 = parse(" to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n<atem:parameter name=\"command\">ls -l", tools_po());
-        CHECK(m2.tool_calls.size() == 1 && m2.tool_calls[0].arguments == "{\"command\":\"ls -l\"}", "cut call closed: %s",
+        CHECK(m2.tool_calls.size() == 1 && m2.tool_calls[0].arguments == "{\"command\":\"ls -l" && !m2.tool_calls[0].complete, "cut call left open: %s",
               m2.tool_calls.empty() ? "-" : m2.tool_calls[0].arguments.c_str());
         const Msg m3 = parse(" to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n<atem:parameter name=\"comm", tools_po());
-        CHECK(m3.tool_calls.size() == 1 && m3.tool_calls[0].arguments == "{}", "cut in a parameter name: %s", m3.tool_calls.empty() ? "-" : m3.tool_calls[0].arguments.c_str());
+        CHECK(m3.tool_calls.size() == 1 && m3.tool_calls[0].arguments == "{" && !m3.tool_calls[0].complete, "cut in a parameter name: %s", m3.tool_calls.empty() ? "-" : m3.tool_calls[0].arguments.c_str());
         const Msg m4 = parse(" to=Bas", tools_po());
         CHECK(m4.tool_calls.empty() && m4.content.empty() && m4.reasoning.empty(), "cut in the header: nothing");
     }
+    test_truncation(rich);
     {   // a parallel_tool_calls = false request reads only the first call
         ParseOptions po = tools_po();
         po.parallel_tool_calls = false;
@@ -1454,8 +1530,69 @@ static void test_misc() {
     CHECK(deferred_tool_text("X", json(), true) == "Loaded tool: X", "unknown tool reference");
 }
 
+static void test_budget() {
+    printf("[budget] the reasoning channel, the budget and what closes it\n");
+    const auto text = [](ThinkBudget & b, const char * s) { for (; *s; ++s) b.feed(100, std::string(1, *s)); };   // a token a byte
+    {   // the header is not prefilled: the model writes " to=self" itself
+        ThinkBudget b(3, "");
+        b.feed(1, " to"); b.feed(2, "=self");
+        CHECK(!b.in_reasoning(), "a header is not reasoning yet");
+        b.feed(tok::kMessage, "<|message|>");
+        CHECK(b.in_reasoning() && b.tokens() == 0 && !b.due(), "delimiters do not count");
+        text(b, "ab");
+        CHECK(!b.due(), "2 of 3");
+        text(b, "c");
+        CHECK(b.due() && b.tokens() == 3, "due at 3 (%d)", b.tokens());
+        b.clear();
+        text(b, "defgh");
+        CHECK(!b.due() && b.tokens() == 8, "at most once a reply");
+    }
+    {   // it ends by itself before the budget: the answer is never cut, a second to=self message counts on
+        ThinkBudget b(4, "");
+        text(b, " to=self"); b.feed(tok::kMessage, "<|message|>"); text(b, "abc"); b.feed(tok::kEom, "<|eom|>");
+        CHECK(!b.in_reasoning(), "<|eom|> closes the reasoning");
+        b.feed(tok::kStart, "<|start|>"); text(b, "assistant to=commentary"); b.feed(tok::kMessage, "<|message|>"); text(b, "Looking at to=self now.");
+        CHECK(!b.in_reasoning() && !b.due() && b.tokens() == 3, "commentary is not reasoning");
+        b.feed(tok::kEom, "<|eom|>"); b.feed(tok::kStart, "<|start|>"); text(b, "assistant to=self"); b.feed(tok::kMessage, "<|message|>"); text(b, "d");
+        CHECK(b.due() && b.tokens() == 4, "both messages count (%d)", b.tokens());
+    }
+    { ThinkBudget b(1, ""); text(b, " to=selfie"); b.feed(tok::kMessage, "<|message|>"); text(b, "x"); CHECK(!b.due(), "a tool whose name starts with self"); }
+    { ThinkBudget b(2, "self"); text(b, "ab"); CHECK(b.due(), "prefilled to=self"); }
+    { ThinkBudget b(1, "user"); text(b, "abc"); CHECK(!b.due() && !b.in_reasoning(), "prefilled to=user"); }
+    { ThinkBudget b(0, "self"); text(b, "abc"); CHECK(!b.due(), "no budget"); }
+    {   // never inside a character: the closing sentence would follow half of it
+        ThinkBudget b(2, "self");
+        text(b, "a\xE2"); CHECK(!b.due(), "1 of 3 bytes");
+        text(b, "\x86"); CHECK(!b.due(), "2 of 3 bytes");
+        text(b, "\x92"); CHECK(b.due() && b.tokens() == 4, "the whole character");
+    }
+    CHECK(think_budget(2048, 0) == 1536 && think_budget(32000, 0) == 24000 && think_budget(200, 0) == 100 && think_budget(127, 0) == 0, "the answer's room");
+    CHECK(think_budget(2048, 1000) == 1000 && think_budget(2048, 2000) == 1536 && think_budget(100, 64) == 64, "a client's budget only lowers it");
+    const std::string w = think_wrap_text("Stop <|eom|> now.");
+    CHECK(w == "\n\nStop < |eom|> now.", "a sentence cannot close the message itself: [%s]", w.c_str());
+    CHECK(think_wrap_close(true) == "<|eom|><|start|>assistant" && think_wrap_close(false) == "<|eom|><|start|>assistant to=user<|message|>", "delimiters");
+    {   // the parser reads a closed reply as the client should see it
+        const Msg a = parse(" to=self<|message|>Hmm" + think_wrap_text("Enough.") + think_wrap_close(false) + "42");
+        CHECK(a.reasoning == "Hmm\n\nEnough." && a.content == "42", "[%s] [%s]", a.reasoning.c_str(), a.content.c_str());
+        const Msg c = parse(" to=self<|message|>Hmm" + think_wrap_text("Enough.") + think_wrap_close(true) + " to=user<|message|>42");
+        CHECK(c.reasoning == "Hmm\n\nEnough." && c.content == "42", "with tools: [%s] [%s]", c.reasoning.c_str(), c.content.c_str());
+    }
+    const std::string in = " to=Write<|message|><atem:function_calls>\n<atem:invoke name=\"Write\">\n<atem:parameter name=\"text\">";
+    CHECK(grammar_release(in + "a <|start|", ">"), "a delimiter spelled out in a value");
+    CHECK(grammar_release(in + "a <|eo", "t|> b"), "... finished inside a longer token");
+    CHECK(!grammar_release(in + "a ", "<|eom|>"), "the control token itself is only refused");
+    CHECK(!grammar_release(in + "a <", "|x"), "no delimiter");
+    CHECK(!grammar_release(" to=user<|message|>a <|start|", ">"), "outside a call");
+    CHECK(grammar_release(in + "x</atem:parameter>", " is the closing tag"), "the value goes on behind its closing tag");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n", "<atem:param"), "the next parameter");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n<atem:parameter name=\"", "bogus"), "an invented parameter is corrected");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n", "</"), "the end of the call");
+    CHECK(!grammar_release(in + "x</atem:parameter>\n", "<|eom|>"), "a call left open is closed, not given up");
+}
+
 int main() {
     test_golden();
+    test_budget();
     test_cache();
     test_parser();
     test_round_trip();
