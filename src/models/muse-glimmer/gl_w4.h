@@ -16,7 +16,7 @@
 //   for each superblock (d, dmin fp16) and sub-block sb (6-bit sc, m from get_scale_min_k4), q8_1 block (d8, q[32]):
 //     acc = fmaf(d8 * (d * sc), dot, acc);  acc = fmaf(-(d8 * sum q), dmin * m, acc)
 //   dot and sum q are exact integers (sum q from the int8s, not the fp16 ds.y); acc runs over the superblocks
-//   wv, wv + 8, .. of each of the 8 waves, then the 8 wave sums are added in wave order. That is ggml's expression
+//   c, c + C, .. of each of C sums (8, lm_head 4), then the C sums are added in order. That is ggml's expression
 //   d8 (d sc dot - dmin m sum) grouped differently: the result is the exact product to fp32 rounding (~1e-7 of the
 //   row's |terms|), not mv_q8's bits. A column's sum depends on nothing but that column: any launch width, any split of
 //   the columns into launches, gives the same bits (so decode and verify agree when both run here).
@@ -37,16 +37,28 @@ namespace g9 {
 
 constexpr int GLW4_JOBS = 4;    // matrices a launch (one K, the same activations)
 constexpr int GLW4_NT = 16;     // columns a launch at most (more: several launches, each reads the weights once)
+// G9_GL_W4_DISP=1 (off; dot4 only): gl_w4.hip's k_gl_w4o and its dispatch. Launches of up to G9_GL_W4_WIDE (32) columns; a launch
+// of at most G9_GL_W4_P2 (96) row groups as two blocks of 4 waves a row group (another order of a row's sum, for every width);
+// G9_GL_W4_PF (9 digits): a superblock of weights ahead at 1, 2, 4, .. 16 columns; G9_GL_W4_REC2=0: one activation record a load.
 
 // Q4_K, one matrix, whole 256-weight superblocks, in ROW (ggml rows) or v4 with one block a superblock (g 1, W 36)
 bool gl_w4_ok(const DevMat & W);
 // true when k_gl_w4 takes v_dot4_i32_i8 and the 10-dword activation records (G9_GL_W4_DOT4, default 1), read once
 bool gl_w4_use_dot4();
+// G9_GL_W4_DISP=1 with the dot4 records, read once
+bool gl_w4_disp();
 // scratch for the packed activations of nt columns at row length K (gl_w4_mv grows a smaller one, which syncs the device)
 size_t gl_w4_rec_bytes(int64_t K, int nt);
+// columns of the launch that takes nt (<= GLW4_NT) of them. Block b of column t is record b * gl_w4_cols(nt) + t of the scratch:
+// with dot4, GLW4_REC dwords: the 32 int8s, d as a float, -(d * sum q)
+int gl_w4_cols(int nt);
+constexpr int GLW4_REC = 10;
+// where a kernel that makes the q8_1 blocks leaves the records too (null: nowhere), and the columns of the launch
+struct GlRecOut { uint32_t * yl = nullptr; int ntl = 1; };
 // out[j][t * os[j] + row] = W[j] row . column t, for nw (1 .. GLW4_JOBS) matrices of one K on the same q8_1 columns xq
 // (K / 32 blocks a column, columns contiguous), nt >= 1 columns. yl: this stream's activation scratch.
-void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl);
+void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl,
+              bool packed = false);   // packed: yl holds xq's records already (nt <= GLW4_NT, dot4)
 
 namespace glw4 {
 

@@ -134,6 +134,7 @@ class GlimmerEngine : public GenEngine {
         GlLookGate gate;                // lookup vs DFlash-2
         g9draft::Rate rate;             // tokens a ms of its recent cycles (draft lengths)
         g9draft::Worth worth;           // whether DFlash-2's own pass pays
+        g9draft::Length len;            // and how many drafts it works out (G9_GL_DRAFT_LEN, default 1; 0: always all)
         // the chance that a lookup draft is kept given the ones before it (batched decode): kept drafts and first misses, fading
         double lk_kept = 19.0, lk_miss = 1.0;
         double lk_keep() const { return lk_kept / (lk_kept + lk_miss); }
@@ -198,14 +199,30 @@ public:
             tg.embed = DFlash2Target::embed_from(f_, f_.at("token_embd.weight"));
             Glimmer * g = m_.get();
             tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
+            if (g->tsplit() && g->lm_split()) {
+                tg.peer.dev0 = g->home_device(); tg.peer.dev1 = g->peer_device(); tg.peer.st1 = g->peer_stream();
+                tg.peer.lm_split = true;
+                tg.peer.v_loc0 = g->v_loc_rank(0); tg.peer.v_loc1 = g->v_loc_rank(1); tg.peer.v_off1 = g->v_off_rank(1);
+                tg.peer.tap_max_rows = g->tap_max_rows();
+                tg.peer.ts_sum = [g](int r, float * x, size_t n, hipStream_t s) { g->ts_sum_ext(r, x, n, s); };
+                tg.peer.ts_exec = [g](const std::function<void()> & f0, const std::function<void()> & f1) { g->ts_exec(f0, f1); };
+                tg.peer.lm_head_local = [g](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t s) {
+                    g->lm_head_local_rank(r, h, hq8, rows, lg, ld, s);
+                };
+                tg.peer.tap_buffer_rank = [g](int r) { return g->tap_buffer_rank(r); };
+            }
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
             if (const char * e = getenv("G9_DFL_PMIN")) op.p_min = (float) atof(e);
             dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), tg, m_->stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft_->set_gemm(m_->gemm_ptr());   // the target's GEMM, same stream
+            if (dft_->tsplit()) m_->set_tap_both(true);
             m_->set_tap_layers(std::vector<int>(dft_->taps(), dft_->taps() + dfl2::NTAP));
             // the taps of a pass go to the drafter context of the slot whose turn it is (act_)
-            m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_ && act_) dft_->ingest(act_->dctx, rows, n, pos0); };
+            if (dft_->tsplit())
+                m_->set_on_tap_rank([this](int rank, const float * rows, int n, int pos0) { if (!defer_tap_ && act_) dft_->ingest_rank(rank, act_->dctx, rows, n, pos0); });
+            else
+                m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_ && act_) dft_->ingest(act_->dctx, rows, n, pos0); };
             fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB, up to %d drafts a cycle, taps %d/%d/%d/%d/%d)\n",
                     dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4]);
         }
@@ -341,6 +358,7 @@ public:
         std::optional<Turn> turn;
         // prefix reuse: the shared prefix (image spans by identity), at most N - 1 (the last token is read again for its logits)
         size_t L = 0;
+        int fork = 0;   // where this prompt parts from the slot's last one, when that far has to be read again (0: no checkpoint there)
         try {
             turn.emplace(*this, S);
             if (S.scope == r.scope) L = shared(S, T, req);
@@ -355,7 +373,7 @@ public:
                 if (dft_) S.dctx.reset();
                 S.scope = r.scope;
             }
-            bool resumed = arch_[0] && !S.scope && r.imgs.empty() && resume(S, T, L);
+            bool resumed = (arch_[0] || base_) && !S.scope && r.imgs.empty() && resume(S, T, L);
             if (!resumed) resumed = borrow(S, T, r.scope.get(), L, sl);
             if (!resumed && (L != S.cur.size() || m.n_past() != (int) S.cur.size())) {
                 int f = m.n_past() == (int) S.cur.size() ? m.rewind_floor((int) L) : 0;
@@ -378,6 +396,10 @@ public:
                         m.reset();
                     }
                     f = (int) c;
+                    static const bool on = !getenv("G9_GL_CKPT_FORK") || atoi(getenv("G9_GL_CKPT_FORK")) != 0;
+                    // at the end of a read pass, as pass_rewind() above: the next chat then reads the rest in a fresh read's passes
+                    if (on) fork = (int) (pass_rewind() ? c + (want - c) / (size_t) m.pchunk() * (size_t) m.pchunk() : want);
+                    if (fork < (int) c + ck_min_) fork = 0;
                 } else if (f == 0) m.reset();
                 else m.set_n_past(f);
                 L = (size_t) f;
@@ -484,10 +506,11 @@ public:
                 }
             };
             if (S.ck && N - 1 >= ck_min_ && (int) L < N - 1) {   // the last token on its own, behind the checkpoint
-                const int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
+                int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
+                if (sys_cut <= (int) L) sys_cut = fork;   // the next chat with the same start goes on from there
                 // a checkpoint's copy: in a turn (taken here, let go by the chunk behind it)
                 S.ck->prefill(T, (int) L, m.stream(), feed, [&] { if (!turn) turn.emplace(*this, S); m.prefill_sync(); set_tap(true); put_bounds(S); },
-                              [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
+                              [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint, sys_cut == fork);
                 feed(N - 1, N);
             } else {   // the last token on its own here too: its rows and logits are the same bits when the rest comes from the cache
                 feed((int) L, N - 1);
@@ -541,6 +564,7 @@ public:
             std::vector<int> take;
             S.rate = g9draft::Rate();
             S.worth.reset();
+            S.len.reset();
             bool warned = false;
             GlLookGate & gate = S.gate;
             gate.begin();
@@ -659,7 +683,8 @@ public:
                     } else if (adapt && !S.worth.draft()) ++n_skip;
                     else {
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(S.dctx, pend, m.n_past(), d, conf, room));
+                        const int ask = adapt && len_ ? std::min(room, S.len.next()) : room;
+                        nd = std::min(ask, dft_->draft(S.dctx, pend, m.n_past(), d, conf, ask));
                         draft_ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                         dfl_ms += draft_ms;
                         for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }
@@ -672,6 +697,7 @@ public:
                             g9draft::pick({g9draft::Offer{Pk, nd, cost_.ctx_ms(m.n_past() * 1e-3)}}, 1, 1 + nd, cost_, lam, take);
                             if (take[0] < nd) ++n_cut;
                             nd = take[0];
+                            S.len.seen(nd_all, nd);
                             src = 2;   // DFlash-2's cycle, also when none of its drafts is worth a column
                         }
                     }
@@ -751,6 +777,10 @@ public:
             fprintf(stderr, "g9-server: %simages %zu, rows %d: encoder cache hits %d, decoder prefix reused %d of %d image rows (%d of %d tokens)\n", sl.c_str(),
                     r.imgs.size(), out.img_rows, out.enc_hits, out.img_rows_reused, out.img_rows, out.n_reused, out.n_prompt);
         on_text(out.text, true);
+        if (base_ && S.ck && !S.scope && out.finish != "cancelled") {
+            try { keep_base(S, T, sys_end(T, r.sys_end)); }
+            catch (const std::exception & e) { fprintf(stderr, "g9-server: Muse Glimmer: base prompt not kept: %s\n", e.what()); }
+        }
         return out;
     }
 
@@ -1135,7 +1165,7 @@ private:
                 g9draft::Calib & cal = cal_[2 * p.kind + (D.greedy ? 0 : 1)];
                 for (int k = 0; k < a; ++k) cal.seen(p.conf[k], true);
                 if (a < p.nd) cal.seen(p.conf[a], false);
-                if (p.src == 2) S.worth.seen(a - lam * (cost_.ms(C) - cost_.ms(C - p.nd) + cost_.ctx_ms(p.nd * p.np * 1e-3)), lam * draft_ms_);
+                if (p.src == 2) S.worth.seen(a - lam * (cost_.ms(C) - cost_.ms(C - p.nd) + cost_.ctx_ms(p.nd * p.np * 1e-3)), lam * draft_ms_, n == 1);
             }
         }
         if (adapt_) {
@@ -1220,9 +1250,10 @@ private:
             S.part[0] = m_->state_regions(0);
             S.part[1] = m_->state_regions(1);
             if (dft_) {
-                S.dctx.ring.alloc(DFlash2Ctx::bytes());
+                dft_->alloc_ctx(S.dctx);
                 S.dctx.reset();
                 S.part[0].push_back({S.dctx.ring.p, S.dctx.ring.n});
+                if (dft_->tsplit()) S.part[1].push_back({S.dctx.ring1.p, S.dctx.ring1.n});
             }
             G9_CK(hipSetDevice(dev_));
             S.bounds.alloc(sizeof(DFlash2Ctx::Bounds));
@@ -1232,6 +1263,8 @@ private:
             b[0] = b[1] = 0;
             for (int k = 0; k < 2; ++k) for (auto & x : S.part[k]) b[k] += x.bytes;
             S.ck = std::make_unique<CheckpointStore>(all, getenv("G9_GL_CKPT_VRAM") ? std::max(0, atoi(getenv("G9_GL_CKPT_VRAM"))) : 0, ckpt_host_bytes() / S_.size());
+            // G9_GL_CKPT_BG (default 1): with one slot, a checkpoint's way to the host does not hold up its request
+            if (S_.size() == 1 && (!getenv("G9_GL_CKPT_BG") || atoi(getenv("G9_GL_CKPT_BG")) != 0)) (void) S.ck->background((size_t) 1 << 30);
         }
         m_->select(0);
         fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint%s%s\n", (b[0] + b[1]) / 1048576.0,
@@ -1242,6 +1275,7 @@ private:
             part_bytes_ = b[0];
             fprintf(stderr, "g9-server: Muse Glimmer: chat resume: up to %zu MB of host RAM\n", chat_resume_mb);
         }
+        if (base_mb > 0) base_ = make_base_cache("Muse Glimmer", b[0] + b[1], dev_, !S_[0]->part[1].empty());
     }
     // G9_GL_PREFIX_SHARE: off unless it says session or all (a value it does not know is off, and said so)
     void init_share() {
@@ -1308,21 +1342,47 @@ private:
                 pts[0].size(), std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_[0]->entries(),
                 (arch_[0]->bytes_used() + (arch_[1] ? arch_[1]->bytes_used() : 0)) / 1048576.0);
     }
+    // both cards' rows for n tokens and both cards' state, in the order of a checkpoint's bytes; each region with its card's stream
+    std::vector<StateRegion> base_rows(int n) const {
+        auto r = m_->seq_regions(0, n);
+        for (auto x : m_->seq_regions(1, n)) { x.s = part_stream(1); r.push_back(x); }
+        return r;
+    }
+    static std::vector<StateRegion> base_state(const Slot & S) {
+        auto r = S.part[0];
+        r.insert(r.end(), S.part[1].begin(), S.part[1].end());
+        return r;
+    }
+    // --base-cache: the system prompt with the tools (T[0 .. n)) of a request that is done. Its rows are still the slot's, its checkpoint
+    // was taken while it was read. After the reply, so that nobody waits for the copy but the other slots' next turn
+    void keep_base(Slot & S, const std::vector<int32_t> & T, int n) {
+        if (n < std::max(1, base_min) || n >= (int) T.size() || base_->touch(T, (size_t) n)) return;
+        Turn turn(*this, S);
+        if ((int) S.cur.size() < n || !std::equal(T.begin(), T.begin() + n, S.cur.begin())) return;
+        keep_base_prompt(*base_, "Muse Glimmer", *S.ck, T, n, [&](int k) { return base_rows(k); }, m_->stream());
+    }
     // a kept conversation that covers more of T than the L tokens (or the checkpoint below them) this slot can give; L: what it then holds
     bool resume(Slot & S, const std::vector<int32_t> & T, size_t & L) {
         Glimmer & m = *m_;
         const bool here = m.n_past() == (int) S.cur.size() && (L == S.cur.size() || m.rewind_floor((int) L) == (int) L);
         const size_t have = here ? L : S.ck->longest(std::vector<int32_t>(T.begin(), T.begin() + L));
         ConvArchive::Ref ref[2];
-        size_t n = arch_[0]->find(T, T.size() - 1, ref[0]);
+        size_t n = arch_[0] ? arch_[0]->find(T, T.size() - 1, ref[0]) : 0;
         while (n > 0 && arch_[1]) {   // the longest both cards have
             const size_t n1 = arch_[1]->find(T, n, ref[1]);
             if (n1 == n) break;
             n = n1 > 0 ? arch_[0]->find(T, n1, ref[0]) : 0;
         }
-        if (n <= have) return false;
         const auto ta = clk::now();
-        for (int k = 0; k < 2; ++k)
+        const char * from = "host RAM";
+        const size_t nb = base_ ? base_->find(T, T.size() - 1) : 0;
+        BaseCache::From bf = BaseCache::From::none;
+        if (nb > have && nb > n) bf = base_->load(T, nb, base_rows((int) nb), base_state(S), m.stream());
+        if (bf != BaseCache::From::none) {
+            n = nb;
+            from = base_from(bf);
+        } else if (n <= have) return false;
+        else for (int k = 0; k < 2; ++k)
             if (arch_[k]) arch_[k]->load(ref[k], m.seq_regions(k, (int) n), S.part[k], part_stream(k));
         got_state(S, (int) n);
         S.cur.assign(T.begin(), T.begin() + n);
@@ -1332,7 +1392,7 @@ private:
         S.ck->clear();   // taken over the rows just replaced
         S.ck->save(S.cur, m.stream());
         L = n;
-        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %zu tokens restored from host RAM in %.1f ms\n", n,
+        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %zu tokens restored from %s in %.1f ms\n", n, from,
                 std::chrono::duration<double, std::milli>(clk::now() - ta).count());
         return true;
     }
@@ -1387,11 +1447,7 @@ private:
         cuts.pass((size_t) n);
         if (pk.live) {
             m.copy_seq(A.id, n);
-            if (dft_) {   // the drafter's ring as the other slot's is, cut back to n
-                G9_CK(hipMemcpyWithStream(S.dctx.ring.p, A.dctx.ring.p, DFlash2Ctx::bytes(), hipMemcpyDeviceToDevice, m.stream()));
-                S.dctx.set_bounds(A.dctx.bounds());
-                DFlash2Drafter::trim(S.dctx, n);
-            }
+            if (dft_) dft_->copy_ctx(S.dctx, A.dctx, n);   // the drafter's ring(s) as the other slot's are, cut back to n
         } else {
             const void * bytes = nullptr;
             bool host = false;
@@ -1420,6 +1476,7 @@ private:
     size_t part_bytes_ = 0;              // a checkpoint's bytes of card 0 (every slot's are as many)
     int ck_min_ = 512;                   // G9_GL_CKPT_MIN
     std::unique_ptr<ConvArchive> arch_[2];   // all slots', used in turns
+    std::unique_ptr<BaseCache> base_;        // --base-cache
     int n_ctx_, dev_ = 0;
     int slot_keep_ = 50;                 // G9_GL_SLOT_KEEP
     g9turn::SlotGate gate_;              // which request has which slot
@@ -1431,6 +1488,7 @@ private:
     // draft lengths (g9-draftlen.h, G9_GL_DRAFT_ADAPT, default 1; 0: every draft the drafter gives is verified). The engine's:
     // written in turns
     bool adapt_ = !getenv("G9_GL_DRAFT_ADAPT") || atoi(getenv("G9_GL_DRAFT_ADAPT")) != 0;
+    bool len_ = !getenv("G9_GL_DRAFT_LEN") || atoi(getenv("G9_GL_DRAFT_LEN")) != 0;
     g9draft::PassCost cost_;             // ms of a verify pass by its columns and context
     // drafts kept by the drafter's confidence: [kind][greedy requests, sampled ones]; kind 0 a new draft, 1 its walk continued in a
     // later pass, 2 a walk from another token of its lattice (lat_walk)

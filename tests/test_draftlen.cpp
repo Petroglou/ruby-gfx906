@@ -56,16 +56,29 @@ int main() {
         check(r.lambda(0.04) == 0.04, "never below plain decoding's");
         Worth w;
         check(w.draft(), "drafting starts on");
-        for (int i = 0; i < 3; ++i) w.seen(0.1, 0.5);
-        int off = 0;
-        while (!w.draft()) ++off;
-        check(off == 2, "three drafts that gave less than they cost: two plain passes");
+        for (int i = 0; i < 7; ++i) w.seen(0.1, 0.5);
+        check(w.draft(), "seven bad drafts are too few to tell");
         w.seen(0.1, 0.5);
-        off = 0;
-        while (!w.draft()) ++off;
-        check(off == 4, "then four");
+        const auto rest = [&] { int off = 0; while (!w.draft()) ++off; return off; };
+        check(rest() == 2, "eight that gave far less than they cost: two plain passes");
+        w.seen(0.1, 0.5);
+        check(rest() == 4, "then four");
+        w.seen(0.1, 0.5);
+        check(rest() == 4, "never more");
         for (int i = 0; i < 8; ++i) w.seen(3.0, 0.5);
-        check(w.draft() && w.draft(), "drafts that pay: on again");
+        check(rest() == 0 && rest() == 0, "drafts that pay: on again");
+        w.reset();
+        int rests = 0;
+        for (int i = 0; i < 200; ++i) { w.seen(i % 4 == 3 ? 2.0 : -0.1, 0.4); rests += rest(); }
+        check(rests == 0, "prose: three drafts of four keep nothing, the fourth pays for them: never rests");
+        w.reset();
+        for (int i = 0; i < 200; ++i) w.seen(0.35, 0.4);
+        check(rest() == 0, "a little below its cost: goes on");
+        w.reset();
+        for (int i = 0; i < 3; ++i) w.seen(0.35, 0.4, false);
+        check(rest() == 2, "several chats, three drafts a little below their cost: rests");
+        for (int i = 0; i < 6; ++i) { w.seen(0.35, 0.4, false); rests = rest(); }
+        check(rests == 16, "several chats: up to 16 passes");
     }
     {   // pass cost by context: k is learned from passes at different contexts, the table stays the empty-context pass
         g9draft::PassCost c(20.0, 3.0, 16);
@@ -88,6 +101,23 @@ int main() {
         g9draft::pick({g9draft::Offer{P, 6, 0.0}, g9draft::Offer{P, 6, c.ctx_ms(150.0)}}, 2, 14, c, 0.12, take);
         check(take[0] > take[1], "of two equal offers the chat with the short context gets more columns");
         check(take[0] >= 1, "and it does get some");
+    }
+    {
+        g9draft::Length l;
+        check(l.next() == 5, "a short block at the start");
+        for (int i = 0; i < 2; ++i) l.seen(l.next(), l.next());
+        check(l.next() == 15, "two blocks taken whole: the whole block");
+        for (int i = 0; i < 40; ++i) l.seen(l.next(), 1);
+        check(l.next() == 5, "short blocks while the passes take one draft");
+        for (int i = 0; i < 2; ++i) l.seen(l.next(), l.next());
+        check(l.next() == 15, "two short blocks taken whole: the whole block again");
+        for (int i = 0; i < 40; ++i) l.seen(l.next(), 3);
+        check(l.next() == 9, "in between, twice what they take and a few");
+        for (int i = 0; i < 40; ++i) l.seen(l.next(), 0);
+        check(l.next() == 3, "nothing taken at all: three");
+        for (int t = 0; t <= 15; ++t) { l.seen(15, t); check(l.next() % 2 == 1 && l.next() >= 3 && l.next() <= 15, "always odd, 3 to 15"); }
+        l.reset();
+        check(l.next() == 5, "a new reply starts over");
     }
     printf(g_fail ? "FAILED: %d\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;

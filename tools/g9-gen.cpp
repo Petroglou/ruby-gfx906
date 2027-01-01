@@ -7,6 +7,7 @@
 #include "qwen35.h"
 #include "inkling.h"
 #include "../src/models/nemotron-cascade3/cascade.h"
+#include "gemma4.h"
 #include "flint.h"
 #include "flint_spec.h"
 #include "glimmer.h"
@@ -149,12 +150,28 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             DFlash2Target tg;
             tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
             tg.lm_head = [&m](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_raw(h, hq8, rows, lg, ld, st); };
+            if (m.tsplit() && m.lm_split()) {
+                tg.peer.dev0 = m.home_device(); tg.peer.dev1 = m.peer_device(); tg.peer.st1 = m.peer_stream();
+                tg.peer.lm_split = true;
+                tg.peer.v_loc0 = m.v_loc_rank(0); tg.peer.v_loc1 = m.v_loc_rank(1); tg.peer.v_off1 = m.v_off_rank(1);
+                tg.peer.tap_max_rows = m.tap_max_rows();
+                tg.peer.ts_sum = [&m](int r, float * x, size_t n, hipStream_t s) { m.ts_sum_ext(r, x, n, s); };
+                tg.peer.ts_exec = [&m](const std::function<void()> & f0, const std::function<void()> & f1) { m.ts_exec(f0, f1); };
+                tg.peer.lm_head_local = [&m](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t s) {
+                    m.lm_head_local_rank(r, h, hq8, rows, lg, ld, s);
+                };
+                tg.peer.tap_buffer_rank = [&m](int r) { return m.tap_buffer_rank(r); };
+            }
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
             dft = std::make_unique<DFlash2Drafter>(dflash, m.n_vocab(), tg, m.stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft->set_gemm(m.gemm_ptr());
+            if (dft->tsplit()) m.set_tap_both(true);
             m.set_tap_layers(std::vector<int>(dft->taps(), dft->taps() + dfl2::NTAP));
-            m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
+            if (dft->tsplit())
+                m.set_on_tap_rank([&](int rank, const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest_rank(rank, dctx, rows, n, pos0); });
+            else
+                m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
             fprintf(stderr, "g9-gen: DFlash-2 drafter %s, up to %d drafts a cycle\n", dflash.c_str(), op.n_max);
         }
         print_vram_use("g9-gen");
@@ -586,7 +603,7 @@ static int run(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     ModelConfig mc = load_config_or_exit(f, "g9-gen");
     if (mc.arch != Arch::QWEN35 && mc.arch != Arch::INKLING && mc.arch != Arch::FLINT && mc.arch != Arch::GLIMMER &&
-        mc.arch != Arch::NEMOCHONK && !Cascade::matches(mc)) {
+        mc.arch != Arch::NEMOCHONK && mc.arch != Arch::GEMMA4 && !Cascade::matches(mc)) {
         fprintf(stderr, "g9-gen: %s cannot be run by this tool (architecture not supported)\n", f.arch().c_str());
         return 1;
     }
@@ -623,6 +640,72 @@ static int run(int argc, char ** argv) {
                     std::chrono::duration<double, std::milli>(first - start).count(), n, n / seconds);
             return 0;
         } catch (const std::exception &e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    }
+    if (mc.arch == Arch::GEMMA4) {
+        try {
+            if (!adapter_specs.empty() || check_n || check_pf_ || batch || depth || pp || !image.empty() || kv_type || kv_host || !dflash.empty())
+                throw std::runtime_error("Gemma 4: one text sequence, f16 KV, optional --mtp-file PATH and --mtp N");
+            if (n_gen < 1 || n_ctx < 1 || toks.empty() || toks.size() + n_gen + Gemma4::few > size_t(n_ctx))
+                throw std::runtime_error("Gemma 4: the prompt and the reply do not fit the context");
+            const std::string head = mtp_d == 0 ? "" : Gemma4::find_draft(argv[1], mc.gemma, mtp_file);
+            GGUFFile df;
+            if (!head.empty()) df.open(head);
+            Gemma4 m(f, mc.gemma, n_ctx, head.empty() ? nullptr : &df);
+            print_vram_use("g9-gen");
+            const int most = head.empty() ? 0 : std::min(mtp_d > 0 ? mtp_d : Gemma4::draft_depth, Gemma4::few - 1);
+            const float gap = mtp_gap >= 0 ? mtp_gap : Gemma4::draft_gap;
+            Sampler smp(sp, m.n_vocab());
+            const int K = smp.topk_needed();
+            std::vector<float> lg(K ? 0 : m.n_vocab()), tv(size_t(Gemma4::few) * std::max(K, 1));
+            std::vector<int32_t> ti(tv.size());
+            auto rows = [&](int n) { if (K) m.topk(n, K, ti.data(), tv.data()); };
+            auto pick = [&](int row) {
+                if (K) return smp.sample_topk(&ti[size_t(row) * K], &tv[size_t(row) * K], K);
+                m.logits_to_host(lg.data(), row);
+                return smp.sample(lg.data());
+            };
+            const auto t0 = clk::now();
+            m.prefill(toks);
+            for (auto id : toks) smp.accept(id);
+            smp.begin_reply();
+            rows(1);
+            int32_t y = pick(0);
+            const auto t1 = clk::now();
+            int n = 0, cycles = 0, drafted = 0, kept = 0, copied = 0;
+            Gemma4Drafts drafts;
+            std::vector<int32_t> seen(toks.begin(), toks.end());
+            double t_draft = 0;
+            if (!chat && !pfile) printf("%s", prompt.c_str());
+            auto emit = [&](int32_t id) {   // false: the reply ends here
+                smp.accept(id);
+                if (tx.is_eog(id)) return false;
+                printf("%s", tx.piece(id).c_str());
+                return ++n < n_gen;
+            };
+            for (bool more = emit(y); more;) {
+                int32_t col[Gemma4::few] = {y};
+                const auto a = clk::now();
+                const int k = drafts.propose(m, seen, y, n_gen - n, most, gap, col + 1);
+                t_draft += std::chrono::duration<double>(clk::now() - a).count();
+                m.check(col, k + 1);
+                rows(k + 1);
+                int i = 0;
+                for (;; ++i) {   // row i is what follows col[i]
+                    y = pick(i);
+                    more = emit(y);
+                    if (!more || i == k || y != col[i + 1]) break;
+                }
+                m.keep(i + 1);
+                seen.insert(seen.end(), col, col + i + 1);
+                drafts.result(k, i);
+                ++cycles; drafted += k; kept += i; copied += drafts.from_text ? i : 0;
+            }
+            const double s = std::chrono::duration<double>(clk::now() - t1).count();
+            fprintf(stderr, "\nGemma 4 prompt %zu: %.3f s, %.1f tok/s; reply %d: %.2f tok/s; %d cycles, drafts %d, kept %d (%.0f %%), %d of them copied from the text, %.2f ms drafting a cycle\n", toks.size(),
+                    std::chrono::duration<double>(t1 - t0).count(), toks.size() / std::chrono::duration<double>(t1 - t0).count(), n, n / s, cycles, drafted, kept,
+                    drafted ? 100.0 * kept / drafted : 0.0, copied, cycles ? 1e3 * t_draft / cycles : 0.0);
+            return 0;
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     }
     if (mc.arch == Arch::NEMOCHONK) {
         if ((mtp_d != -1 && mtp_d != int(!mtp_file.empty())) || mtp_gap != -1 || draft_vocab != -1 || !dflash.empty() ||

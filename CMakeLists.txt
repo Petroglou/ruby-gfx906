@@ -54,10 +54,10 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
 set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
-set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
+set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp src/models/gemma4/gemma4_config.cpp)
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/base_cache.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
-          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip)
+          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip src/models/gemma4/gemma4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
@@ -82,10 +82,11 @@ list(APPEND G9_SOURCES src/kernels/mv_tail4.hip)
 list(APPEND G9_SOURCES src/kernels/draft_short.hip)
 list(APPEND G9_SOURCES src/kernels/mv_kq.hip)
 list(APPEND G9_SOURCES src/kernels/mv_share.hip)
+list(APPEND G9_SOURCES src/kernels/mmq_iq.hip)
 list(APPEND G9_SOURCES src/models/qwen4-35b-a3b/qwen4_r25.hip)
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
-target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/models/muse-glimmer src/models/nemotron-cascade3 src/models/nemochonk src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/models/muse-glimmer src/models/nemotron-cascade3 src/models/nemochonk src/models/gemma4 src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
 target_sources(g9core PRIVATE src/models/qwen4-35b-a3b/qwen4_r27.hip)   # G9_R27_HC
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
@@ -147,12 +148,16 @@ g9_tool(g9-loader-test g9text)   # CPU only: crafted / truncated / corrupted GGU
 g9_tool(g9-ggufscan llama-common vendor::hash)   # CPU only: the GGUF checks of the loader on their own (tests/gguf_scan.py)
 g9_tool(g9-cascade3-test g9text)
 g9_tool(g9-nemochonk-test g9text)
+g9_tool(g9-gemma4-test g9text)
 g9_tool(g9-fit-test)   # the per-position cache charge shared by the fit plan and the DSA case (no GPU needed)
 g9_tool(g9-checkpoint-test)
+g9_tool(g9-base-test)        # base prompts: the three places, their budgets, damaged and foreign files (a card, no model)
 g9_tool(g9-repack-test)
 g9_tool(g9-mvtest)
 g9_tool(g9-shortlist-test)   # the draft head's shortlist kernels alone: identity, survival, time against the whole head
 g9_tool(g9-dqtest)
+g9_tool(g9-mmq-iq-test)   # the prompt kernels of mmq_iq.hip against the items kernels, and their time
+g9_tool(g9-prompt-check g9text)   # Cascade-3 / NemoChonk: a long prompt's next predictions, against another build's or setting's
 g9_tool(g9-iq-skinny-test)   # reads of 1 .. 16 tokens: the fused kernels against the CPU, and their time against the usual route
 g9_tool(g9-q2route)          # Q2_0 matrices: every dequantized value against ggml's
 g9_tool(g9-kld llama-common)
@@ -320,6 +325,20 @@ if (G9_GLIMMER_TESTS)
     add_executable(test_share tests/test_share.cpp)
     target_include_directories(test_share PRIVATE tools)
     set_target_properties(test_share PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: the layout the prompt GEMM packs Q4_K / Q5_K rows into (src/kernels/q4v.h)
+    add_executable(test_q4v tests/test_q4v.cpp)
+    target_link_libraries(test_q4v PRIVATE g9core)
+    set_target_properties(test_q4v PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: Glimmer tensor-split lm_head (G9_GL_TS_LM) slice/skip rules and split argmax/top-k merge
+    add_executable(test_glimmer_ts_lm tests/test_glimmer_ts_lm.cpp)
+    target_include_directories(test_glimmer_ts_lm PRIVATE src/models/muse-glimmer src/models/nemochonk src/models/gemma4 src/models/nemotron-cascade3 src/core src/kernels ${LCPP}/ggml/include)
+    target_link_libraries(test_glimmer_ts_lm PRIVATE hip::host)
+    set_target_properties(test_glimmer_ts_lm PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: two-card DFlash-2 tensor split (G9_DFL_TS) switch, dual-rank bounds and top-K merge
+    add_executable(test_dflash2_ts tests/test_dflash2_ts.cpp)
+    target_include_directories(test_dflash2_ts PRIVATE src/models/muse-glimmer src/models/nemochonk src/models/gemma4 src/models/nemotron-cascade3 src/core src/kernels ${LCPP}/ggml/include)
+    target_link_libraries(test_dflash2_ts PRIVATE hip::host)
+    set_target_properties(test_dflash2_ts PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 # CPU only, no model: greedy acceptance, the image cache and size check, the two-card wait message
 if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)

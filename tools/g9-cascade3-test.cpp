@@ -65,6 +65,59 @@ static bool compare(Cascade &m, const std::vector<int32_t> &seed) {
     m.reset();
     return exact;
 }
+// A check of n tokens of which k are kept leaves the state of k tokens read one at a time, and its rows are a decode step's logits
+static bool compare_check(Cascade &m, const std::vector<int32_t> &seed) {
+    bool all = true;
+    std::vector<float> one(m.n_vocab()), row(m.n_vocab());
+    for (auto [n, k] : {std::pair<int, int>{2, 1}, {5, 5}, {8, 3}, {8, 8}}) {
+        std::vector<int32_t> lead, cols;
+        for (int i = 0; i < 40; i++)
+            lead.push_back(seed[i % seed.size()]);
+        for (int i = 0; i < n; i++)
+            cols.push_back(seed[(i * 3 + 1) % seed.size()]);
+        m.reset();
+        m.prefill(lead);
+        m.check(cols.data(), n);
+        std::vector<std::vector<float>> rows(n, row);
+        for (int i = 0; i < n; i++)
+            m.check_logits_to_host(rows[i].data(), i);
+        // every row's K largest, as a sort of the row gives them: the largest first, of equals the lower id first
+        bool top = true;
+        std::vector<int> order(m.n_vocab());
+        for (int K : {1, 8, 64}) {
+            std::vector<int32_t> id(n * K);
+            std::vector<float> val(n * K);
+            m.topk(n, K, id.data(), val.data());
+            for (int r = 0; r < n; r++) {
+                for (int i = 0; i < m.n_vocab(); i++)
+                    order[i] = i;
+                std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) { return rows[r][a] > rows[r][b] || (rows[r][a] == rows[r][b] && a < b); });
+                for (int i = 0; i < K; i++)
+                    top = top && id[r * K + i] == order[i] && val[r * K + i] == rows[r][order[i]];
+            }
+        }
+        m.keep(k);
+        G9_CK(hipDeviceSynchronize());
+        auto got = CascadeFixture::snapshot(m);
+        m.reset();
+        m.prefill(lead);
+        bool logits = true;
+        for (int i = 0; i < k; i++) {
+            m.decode(cols[i]);
+            m.logits_to_host(one.data());
+            logits = logits && one == rows[i];
+        }
+        G9_CK(hipDeviceSynchronize());
+        auto want = CascadeFixture::snapshot(m);
+        // the snapshot ends with the last decode's logits, which a check keeps elsewhere: compare the state and the KV rows
+        const size_t n_state = want.size() - 4 * m.n_vocab();
+        const bool state = std::equal(want.begin(), want.begin() + n_state, got.begin());
+        printf("check of %d, %d kept: state_equal=%d logits_equal=%d topk=%d\n", n, k, state, logits, top);
+        all = all && state && logits && top;
+    }
+    m.reset();
+    return all;
+}
 static int needle(Cascade &m, Text &tx, int ctx) {
     std::string filler;
     for (int i = 0; i < 3500; i++)
@@ -111,18 +164,22 @@ static int needle(Cascade &m, Text &tx, int ctx) {
 }
 int main(int argc, char **argv) try {
     setbuf(stdout, nullptr);
+    if (argc != 3)
+        setenv("G9_CASCADE_GEMM", "0", 1);   // the state comparison is about the path that is bit for bit decode's
     if (argc != 2 && argc != 3)
         return 2;
     GGUFFile f;
     f.open(argv[1]);
     Text tx(argv[1]);
     auto tokens = tx.tokenize("The capital of France is", true, true);
-    int ctxSize = argc == 3 ? std::stoi(argv[2]) : 512;
+    int ctxSize = argc == 3 ? std::stoi(argv[2]) : 1024;
     Cascade m(f, ctxSize);
     if (argc == 3)
         return needle(m, tx, ctxSize);
     if (!compare(m, tokens))
         return 3;
+    if (!compare_check(m, tokens))
+        return 4;
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;

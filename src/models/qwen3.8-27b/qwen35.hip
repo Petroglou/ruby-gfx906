@@ -4,6 +4,7 @@
 // drift. Order of a layer, from llama.cpp src/models/qwen35.cpp:
 //   x += mixer(rms(x) * attn_norm); x += mlp(rms(x) * post_attention_norm); logits = output(rms(x) * output_norm)
 #include "qwen35.h"
+#include "ram.h"
 #include "../clef/clef.h"
 #include "gemm.h"
 #include "kv_tq4.cuh"
@@ -32,6 +33,7 @@
 #include <sys/uio.h>
 #include <linux/io_uring.h>
 #include <cerrno>
+#include <csignal>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -3258,7 +3260,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                         // slot it is slower than one card. Fix planned for 2.0.1 (plans/tsplit-2.0.1.md).
             throw std::runtime_error("tensor split (G9_TSPLIT) is not supported on Qwen4 in this version; for two cards, "
                                      "including two 16 GB cards, use the layer split: G9_SPLIT=1,0 (docs/multi-gpu.md)");
-        ts_ = std::make_unique<TsGroup>(a, b);
+        ts_ = std::make_unique<TsGroup>(a, b, c0.n_embd, rs_);
         comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
         if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every %s rows on card %d, half on card %d, the rest on both\n", c0.moe ? "expert's" : "feed-forward matrix's", a, b);
         else fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
@@ -3429,6 +3431,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             else ple_io_.reset();
         }
         if (pemb_t_ && !ple_io_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
+        if (pemb_t_ && !ple_io_ && !o.share) {   // said once, by the first copy of the model
+            const std::string note = table_ram_note(pemb_t_->nbytes, ram_free());
+            if (!note.empty()) fprintf(stderr, "qwen4: WARNING: %s\n", note.c_str());
+        }
         if (pemb_t_ && !ple_io_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
             const auto t0 = std::chrono::steady_clock::now();
             const uintptr_t a = (uintptr_t) (pf_ ? *pf_ : f).data(*pemb_t_), a0 = a & ~(uintptr_t) 4095;
@@ -3587,6 +3593,34 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
         G9_CK(hipEventCreateWithFlags(&ev_home_, hipEventDisableTiming));
         G9_CK(hipHostMalloc((void **) &xfer_, NB * HW * 4, hipHostMallocDefault));
+        // G9_SPLIT_P2P=1 (experimental): the hop as one hipMemcpyPeerAsync instead of a D2H + H2D through xfer_ (one
+        // pass over the link, no host stop; a token saves two small copies, a prefill chunk one). The tensor split
+        // keeps its all-reduce on host memory either way: peer copies segfaulted on a 16 GB BAR one-side box there,
+        // and the layer-split hop has never tried them -- a box with that BAR may crash at the probe below. The stock
+        // pair stays the fallback: peer access refused or the probe failed here, a failed copy at run time (hop_in
+        // takes the stock route from that hop on), or the switch at 0.
+        static const bool want_p2p = getenv("G9_SPLIT_P2P") && atoi(getenv("G9_SPLIT_P2P")) != 0;
+        if (want_p2p) {
+            int can_f = 0, can_h = 0;
+            if (hipDeviceCanAccessPeer(&can_f, dev_far_, dev_home_) != hipSuccess) { (void) hipGetLastError(); can_f = 0; }
+            if (hipDeviceCanAccessPeer(&can_h, dev_home_, dev_far_) != hipSuccess) { (void) hipGetLastError(); can_h = 0; }
+            if (can_f && can_h) {
+                hipError_t ef = hipSuccess, eh = hipSuccess;
+                { DevScope ds(dev_far_); ef = hipDeviceEnablePeerAccess(dev_home_, 0); }
+                { DevScope ds(dev_home_); eh = hipDeviceEnablePeerAccess(dev_far_, 0); }
+                if (ef != hipSuccess && ef != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_f = 0; }
+                if (eh != hipSuccess && eh != hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); can_h = 0; }
+            }
+            p2p_ = can_f && can_h;
+            if (p2p_) {   // one 16-byte probe copy, synced: a pair that only errors learns it here, not at the first hop
+                hipError_t pe = hipErrorInvalidValue;
+                { DevScope ds(dev_far_); pe = hipMemcpyPeerAsync(reg_[0]->p, dev_home_, alt_[0].p, dev_far_, 16, alt_st_); }   // xres_[0]'s two copies
+                if (pe == hipSuccess) pe = hipStreamSynchronize(alt_st_);
+                if (pe != hipSuccess) { (void) hipGetLastError(); p2p_ = false; }
+            }
+            fprintf(stderr, "g9: split: hop %s (G9_SPLIT_P2P, can-access-peer %d->%d %d, %d->%d %d)\n",
+                    p2p_ ? "over a peer copy" : "through host memory", dev_far_, dev_home_, can_f, dev_home_, dev_far_, can_h);
+        }
         go_far();
         nr_far_ = build_commit_table(ssm_, conv_, alt_cl_, 0, split_);   // the far card's gsv_ / qkvs_ are swapped in
         go_home();
@@ -3682,12 +3716,29 @@ void Qwen35::set_img_pos(const void * host, size_t bytes) {
 }
 
 void Qwen35::hop_out(DevBuf & b, size_t bytes) {
+    if (p2p_) { hop_src_ = b.p; G9_CK(hipEventRecord(ev_far_, st_)); return; }   // the copy runs in hop_in, on the reading card's stream (its order guards the write after the reads)
     G9_CK(hipStreamWaitEvent(st_, ev_home_, 0));   // the last hop's upload has read xfer_
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_far_, st_));
 }
 
 void Qwen35::hop_in(DevBuf & b, size_t bytes) {
+    if (p2p_) {
+        G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
+        const hipError_t e = hipMemcpyPeerAsync(b.p, dev_home_, hop_src_, dev_far_, bytes, st_);
+        if (e == hipSuccess) { G9_CK(hipEventRecord(ev_home_, st_)); return; }
+        // a copy that stopped working mid-run: the stock pair from this hop on. alt_st_ is the far card's stream here
+        // (swap_side traded the names) and its card's context for the copy out
+        (void) hipGetLastError();
+        p2p_ = false;
+        fprintf(stderr, "g9: split: peer copy failed (%s), hops through host memory again\n", hipGetErrorString(e));
+        { DevScope ds(dev_far_); G9_CK(hipMemcpyAsync(xfer_, hop_src_, bytes, hipMemcpyDeviceToHost, alt_st_)); }
+        G9_CK(hipEventRecord(ev_far_, alt_st_));
+        G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
+        G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
+        G9_CK(hipEventRecord(ev_home_, st_));
+        return;
+    }
     G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_home_, st_));
@@ -3804,6 +3855,8 @@ Qwen35::~Qwen35() {
     for (int g = 0; g < 2; ++g) {
         if (mpin_[g]) (void) hipHostFree(mpin_[g]);
         if (mpev_[g]) (void) hipEventDestroy(mpev_[g]);
+        if (epin_[g]) (void) hipHostFree(epin_[g]);
+        if (epev_[g]) (void) hipEventDestroy(epev_[g]);
         if (gtk_[g]) (void) hipHostFree(gtk_[g]);
         if (gin_[g]) (void) hipHostFree(gin_[g]);
         if (gev_[g]) (void) hipEventDestroy(gev_[g]);
@@ -3976,15 +4029,28 @@ int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float
     return ks;
 }
 
-// G9_PARTS=1: an event after each part of q4_body; the time since the event before goes to that part. Printed at exit, by card and
-// columns, the cost of an event itself taken off (PNIL: two in a row)
+// G9_PARTS=1: an event after each part of a pass (q4_body, and since r2b the dense prefill's layer loop); the time since
+// the event before goes to that part. Printed by card and columns, the cost of an event itself taken off (PNIL: two in a
+// row). The old print ran in this struct's destructor, which nothing reaches: g9-server dies on SIGTERM's default
+// disposition and g9-lab quits through exit(), which skips the heap-held models. So a live instance registers itself here
+// and a dump runs from an atexit handler, from SIGUSR1 (print, keep running: a mid-run flush), and from SIGTERM (print,
+// then the default disposition ends the process as before). The handlers are installed when the first part() fires, so
+// nothing changes without G9_PARTS=1. fprintf under a signal is not async-signal-safe: the print can interleave or tear
+// if the signal lands mid-line elsewhere -- accepted for a debug-only probe (the events already on the books are
+// completed passes, so no HIP calls happen in the handler).
 enum { PMIX, PGDN, PATT, PFFN, PJOIN, POTHER, PNIL, PN };
 struct PartProf {
-    std::vector<hipEvent_t> ev; std::vector<int> kind; size_t n = 0; int rank, nt = 0;
+    std::vector<hipEvent_t> ev; std::vector<int> kind, dev; size_t n = 0; int rank, nt = 0;
     struct Sum { double us[PN] = {}; long cnt[PN] = {}, passes = 0; };
     std::map<int, Sum> by;
-    explicit PartProf(int r) : rank(r) {}
+    explicit PartProf(int r) : rank(r) { live().push_back(this); }
     ~PartProf() {
+        for (size_t i = 0; i < live().size(); ++i) if (live()[i] == this) { live()[i] = live().back(); live().pop_back(); break; }
+        show("destructor");
+    }
+    void show(const char * when) const {
+        if (by.empty() || shown) return;
+        shown = true;
         static const char * nm[] = {"mixers", "gdn", "attention", "ffn", "exchange", "other"};
         for (auto & b : by) {
             const Sum & s = b.second; const double nil = s.cnt[PNIL] ? s.us[PNIL] / s.cnt[PNIL] : 0; double all = 0;
@@ -3992,15 +4058,37 @@ struct PartProf {
             for (int k = 0; k < PNIL; ++k) { const double ms = (s.us[k] - nil * s.cnt[k]) / 1e3 / s.passes; all += ms; char c[96]; snprintf(c, 96, "  %s %.3f (%.0f)", nm[k], ms, (double) s.cnt[k] / s.passes); l += c; }
             fprintf(stderr, "parts: card %d, %d columns, %ld passes, ms a pass %.3f:%s  [event %.1f us]\n", rank, b.first, s.passes, all, l.c_str(), nil);
         }
+        fprintf(stderr, "parts: card %d: the lines above (%s)\n", rank, when);
+    }
+    mutable bool shown = false;
+    static std::vector<PartProf *> & live() { static std::vector<PartProf *> v; return v; }
+    static void dump(const char * when) {
+        for (const PartProf * p : live()) p->show(when);
+        if (!live().empty()) fprintf(stderr, "parts: dump (%s), %zu instance(s) still live\n", when, live().size());
+    }
+    static void on_sigusr1(int) { dump("SIGUSR1"); }
+    static void on_sigterm(int) {
+        dump("SIGTERM");
+        signal(SIGTERM, SIG_DFL);
+        raise(SIGTERM);
+    }
+    static void install() {
+        std::atexit([] { dump("atexit"); });
+        signal(SIGUSR1, on_sigusr1);
+        signal(SIGTERM, on_sigterm);
     }
 };
 void Qwen35::part(int kind, bool end) {
     static const bool on = getenv("G9_PARTS") && atoi(getenv("G9_PARTS")) != 0;
     if (!on) return;
+    static const bool hooked = [] { PartProf::install(); fprintf(stderr, "parts: dump on SIGUSR1 (keep running) or SIGTERM (prints, then stops); again at exit\n"); return true; } ();
+    (void) hooked;
     if (!parts_) parts_ = std::make_shared<PartProf>(ts_rank_);
     PartProf & P = *parts_;
     auto rec = [&](int k) {
-        if (P.n == P.ev.size()) { hipEvent_t e; G9_CK(hipEventCreate(&e)); P.ev.push_back(e); P.kind.push_back(0); }
+        int d; G9_CK(hipGetDevice(&d));   // the card the pass is on now: a layer split's swap_side trades it mid-pass
+        if (P.n == P.ev.size()) { hipEvent_t e; G9_CK(hipEventCreate(&e)); P.ev.push_back(e); P.kind.push_back(0); P.dev.push_back(d); }
+        else if (P.dev[P.n] != d) { G9_CK(hipEventDestroy(P.ev[P.n])); G9_CK(hipEventCreate(&P.ev[P.n])); P.dev[P.n] = d; }   // an event is timed on the card that created it
         P.kind[P.n] = k; G9_CK(hipEventRecord(P.ev[P.n++], st_));
     };
     if (kind < 0) { P.n = 0; P.nt = -kind; rec(PNIL); rec(PNIL); return; }   // a pass of -kind columns starts
@@ -4009,7 +4097,10 @@ void Qwen35::part(int kind, bool end) {
     if (!end) return;
     G9_CK(hipStreamSynchronize(st_));
     auto & s = P.by[P.nt]; ++s.passes;
-    for (size_t i = 1; i < P.n; ++i) { float ms = 0; G9_CK(hipEventElapsedTime(&ms, P.ev[i - 1], P.ev[i])); s.us[P.kind[i]] += ms * 1e3; ++s.cnt[P.kind[i]]; }
+    for (size_t i = 1; i < P.n; ++i) {
+        if (P.dev[i - 1] != P.dev[i]) continue;   // the interval crosses the cards, and elapsed between two cards' events is an invalid resource handle: the hop's time stays unbooked
+        float ms = 0; G9_CK(hipEventElapsedTime(&ms, P.ev[i - 1], P.ev[i])); s.us[P.kind[i]] += ms * 1e3; ++s.cnt[P.kind[i]];
+    }
     P.n = 0;
 }
 
@@ -4115,8 +4206,86 @@ static bool attn2_on() {
     static const bool on = !getenv("G9_ATTN2") || atoi(getenv("G9_ATTN2")) != 0;
     return on;
 }
+// G9_ATTN_PF_Q8 (exact string "1") and its position cap G9_ATTN_PF_MAX (default 4096, 0: none). The cap's story lives at
+// its use in layer_attn; shared here so the prefill's G9_PF_PIPE reserve can size the attention buffers only when that
+// path can actually run a prompt of this length.
+static bool apf_q8_on() {
+    static const bool on = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
+    return on;
+}
+static int apf_pos_max() {
+    static const int v = getenv("G9_ATTN_PF_MAX") ? atoi(getenv("G9_ATTN_PF_MAX")) : 4096;
+    return v;
+}
+static bool apf_runs(int kv_type, int pbase, int nt) { return kv_type == KV_F16 || (apf_q8_on() && (apf_pos_max() <= 0 || pbase + nt <= apf_pos_max())); }
+// G9_PF_PIPE=1 (experimental, off by default): on a layer split the chunk boundaries stop hosting a blocking copy, so the
+// far card runs chunk i + 1's first layers while the home card still runs chunk i's last ones. The two streams and the
+// hop's event pair are already there (hop_out/hop_in, G9_SPLIT_P2P's comment); what kept the cards serial was the chunk's
+// embed upload -- hrow_ is a pageable vector, and a 20 MB pageable copy is the one host-blocking op left in the loop (the
+// repo met it before: core/upload.h keeps pageable transfers under ROCclr's 64 KiB registration threshold, and mtp_upload
+// moved to a pinned ring because a big pageable copy "holds the host until the stream gets there"). Off: the stock path,
+// bit for bit. nch == 1 has nothing to overlap; the only difference is the pinned upload itself.
+static bool pf_pipe_on() {
+    static const bool on = getenv("G9_PF_PIPE") && atoi(getenv("G9_PF_PIPE")) != 0;
+    return on;
+}
+
+// G9_WARM=N (layer split): each card waits while the other one works, and its first layers after the wait run slow. A small
+// random-read kernel (one block, 16 threads, N iterations) on a stream of its own keeps both cards reading memory. About 12 ms
+// of it stays queued. It touches only its own buffers, so the output does not change.
+__global__ void k_warm(const unsigned * __restrict__ buf, unsigned mask, unsigned * __restrict__ out, int iters) {
+    unsigned x = threadIdx.x + 1u;
+    for (int i = 0; i < iters; ++i) { x = x * 1664525u + 1013904223u; x += buf[(x >> 4) & mask]; }
+    out[threadIdx.x] = x;   // keeps the reads from being optimized away
+}
+
+static void warm_tick(int far, int home) {
+    static const int iters = getenv("G9_WARM") ? atoi(getenv("G9_WARM")) : 0;
+    if (iters <= 0) return;
+    constexpr int THREADS = 16;
+    constexpr unsigned WORDS = 4u << 20;   // 16 MB: past the L2
+    constexpr int64_t HORIZON_US = 12000, TICK_US = 1000;
+    constexpr int QMAX = 64;
+    struct Card { hipStream_t st = nullptr; unsigned * buf = nullptr, * out = nullptr; hipEvent_t ev[QMAX] = {}; int depth = 0, head = 0, n = 0; };
+    static Card cards[2];
+    static int64_t last = 0;
+    auto now_us = [] {
+        return (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const int64_t now = now_us();
+    if (now - last < TICK_US) return;
+    last = now;
+    for (int i = 0; i < 2; ++i) {
+        const int dev = i ? home : far;
+        DevScope ds(dev);
+        Card & w = cards[i];
+        auto launch = [&] { k_warm<<<1, THREADS, 0, w.st>>>(w.buf, WORDS - 1, w.out, iters); };
+        if (!w.st) {
+            G9_CK(hipStreamCreateWithFlags(&w.st, hipStreamNonBlocking));
+            G9_CK(hipMalloc(&w.buf, (size_t) WORDS * sizeof(unsigned)));
+            G9_CK(hipMalloc(&w.out, THREADS * sizeof(unsigned)));
+            G9_CK(hipMemsetAsync(w.buf, 0, (size_t) WORDS * sizeof(unsigned), w.st));
+            launch();   // the first launch also loads the kernel: time the second
+            G9_CK(hipStreamSynchronize(w.st));
+            const int64_t t0 = now_us();
+            launch();
+            G9_CK(hipStreamSynchronize(w.st));
+            const int64_t dur = std::max<int64_t>(1, now_us() - t0);
+            w.depth = (int) std::max<int64_t>(2, std::min<int64_t>(QMAX, (HORIZON_US + dur - 1) / dur));
+            for (int k = 0; k < w.depth; ++k) G9_CK(hipEventCreateWithFlags(&w.ev[k], hipEventDisableTiming));
+            fprintf(stderr, "g9: keep-warm on card %d: %d iterations, %lld us a kernel, %d queued\n", dev, iters, (long long) dur, w.depth);
+        }
+        // count what is really pending: beside the model a kernel takes longer than timed, and a queue filled by the clock would grow
+        while (w.n && hipEventQuery(w.ev[w.head]) == hipSuccess) { w.head = (w.head + 1) % w.depth; --w.n; }
+        for (; w.n < w.depth; ++w.n) {
+            launch();
+            G9_CK(hipEventRecord(w.ev[(w.head + w.n) % w.depth], w.st));
+        }
+    }
+}
 
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+    if (split_) warm_tick(dev_far_, dev_home_);
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
     const bool r8 = c.qwen4 && q4_r8_on() && nt >= 1 && nt <= 5 && nt <= mv_cols_ && !attn_old_ &&
@@ -4191,8 +4360,12 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     static const bool apf_old = getenv("G9_ATTN_PF_OLD") != nullptr;
-    static const bool apf_q8 = getenv("G9_ATTN_PF_Q8") && !strcmp(getenv("G9_ATTN_PF_Q8"), "1");
-    if (nt > NMAX && gemm_ && (kv_type_ == KV_F16 || (apf_q8 && pbase + nt <= 4096)) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
+    // G9_ATTN_PF_MAX (default 4096, apf_pos_max): cap on pbase + nt for the q8_0 / tq4 unpack-to-f16 path. The 4096 is where the first
+    // quality check of the path stopped (commit 81d6ce3, 4K tokens; its note lives in env.md), not a memory bound: the
+    // score buffers below already follow G9_ATTN_PF_MB and only the two unpack buffers grow with the context (every KV
+    // head at once: 4 KiB a token on the 27B, half of it a card on a tensor split). The later check ran 12K tokens and stayed inside the limits (commit 6dba39e, KLD 0.0180 vs 0.0183).
+    // 0: no cap. tq4 stayed over the limits even at 4K (0.0280), so raising the cap is a q8_0 recommendation only.
+    if (nt > NMAX && gemm_ && apf_runs(kv_type_, pbase, nt) && !attn_old_ && !apf_old) {   // prefill chunk: attention as GEMMs
         gemm_->attn(q_.as<float>(), kv_k_[il].p, kv_v_[il].p, kv_type_ == KV_TQ4 ? nullptr : gate_.as<float>(), ao_.as<float>(), nt, pbase, c.n_head, c.n_head_kv, hd,
                     c.attn_scale, kv_type_);
         if (kv_type_ == KV_TQ4) k_tq4_inv_gate<<<nt * c.n_head, 256, 0, st_>>>(ao_.as<float>(), gate_.as<float>(), nt * c.n_head);
@@ -4828,7 +5001,9 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     if (n < 1) throw std::runtime_error("qwen35: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     const bool tied = f_.find("output.weight") == nullptr;
-    if (!all_logits && n < pf_min_) {   // short prompt: forward_n chunks (no weight conversion; bit-identical to decode)
+    const bool grid = grid_, on_grid = grid && n_past_ > 0 && n_past_ % pm_ == 0;   // on_grid: a chunk however short, as a read from the start has it
+    grid_ = false;
+    if (!all_logits && n < pf_min_ && !on_grid) {   // short prompt: forward_n chunks (no weight conversion; bit-identical to decode)
         for (int s = 0; s < n;) {
             const int k = std::min(NMAX, n - s), p0 = n_past_;
             forward_n(toks + s, k);
@@ -4849,34 +5024,55 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
     int P = 0;
     const auto tp0 = std::chrono::steady_clock::now();
     const int nch = (n + pm_ - 1) / pm_;   // equal chunks (each pays a dequant of every matrix)
+    const bool pipe = split_ && pf_pipe_on();
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         if (ci) pf_yield(false);
-        P = (n - s + nch - ci - 1) / (nch - ci);
+        P = grid ? std::min(n - s, pm_ - n_past_ % pm_) : (n - s + nch - ci - 1) / (nch - ci);
         if (cap_dst_ && cap_pos_ == n_past_) {   // capture_state on a chunk's edge: the state as it is
             size_t o = 0;
             for (const StateRegion & r : state_regions()) { cap_copy(o, r.dev, r.bytes); o += r.bytes; }
             cap_done_ = true;
         }
         go_far();
-        gemm_->begin();   // weights of the next matmul dequantise while this one runs
-        for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], hrow_.data() + (size_t) i * E);
-        G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
+        gemm_->begin();
+        // G9_PF_PIPE: one grow of the attention buffers a chunk would put a hipStreamSynchronize back between the chunks
+        // (Gemm::grow), and on the far card that stream's tail is the hop, whose copy-out waits for the peer's upload --
+        // i.e. the serial schedule again. The first chunk sizes them for the whole prompt instead (a no-op once grown);
+        // only when the GEMM attention can run this prompt at all (apf_runs; otherwise the buffers stay out of the way).
+        if (pipe && ci == 0 && apf_runs(kv_type_, n_past_, n)) gemm_->attn_reserve(pm_, n_past_ + n, c.n_head, c.n_head_kv, c.head_dim, kv_type_);
+        part(-P);   // G9_PARTS: one pass a chunk; on a layer split the events cross the hop, so the intervals are completion times on whichever card
+        float * edst = pipe ? pf_embed_slot() : hrow_.data();
+        for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[s + i], edst + (size_t) i * E);
+        G9_CK(hipMemcpyAsync(xres_[cur_].p, edst, (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
+        if (pipe) G9_CK(hipEventRecord(epev_[epi_], st_));   // the copy that reads this slot (the next one waits for it)
+        part(POTHER);
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
             if (il) pf_yield(true);
-            if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
+            if (split_ && il == split_) {
+                hop_x(pend, P);
+                pend = nullptr;
+                gemm_->begin();
+                if (pipe && ci == 0 && apf_runs(kv_type_, n_past_, n)) gemm_->attn_reserve(pm_, n_past_ + n, c.n_head, c.n_head_kv, c.head_dim, kv_type_);   // the home card's Gemm now
+            }
+            part(POTHER);   // the tail of the last layer (ts_sum, the hop) lands here
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
+            part(PMIX);   // the norm is the dense analogue of q4_body's mixer (part label convention there)
             if (c.is_recr(il)) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
+            part(c.is_recr(il) ? PGDN : PATT);
             ts_sum(t_.as<float>(), (size_t) P * E);
             norm_q8(t_.as<float>(), Vv(L(il, "post_attention_norm.weight")), P);
+            part(PMIX);
             layer_ffn(il, P);
+            part(PFFN);
             ts_sum(t_.as<float>(), (size_t) P * E);
             pend = t_.as<float>();
         }
         norm_q8(pend, Vv("output_norm.weight"), P);
         G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) P * E * 4, hipMemcpyDeviceToDevice, st_));
+        part(PMIX, true);   // one chunk's trunk done: sync + book it (the output head / MTP fill below belong to no pass)
         if (all_logits)
             for (int r = 0; r < P; r += NMAX) {
                 const int k = std::min(NMAX, P - r);
@@ -5356,13 +5552,16 @@ bool Qwen35::draft_special(const DevMat & Wo, int64_t cut, DevMat & Ws) {
     return true;
 }
 
-// G9_DRAFT_SHORTLIST=1 (draft_short.h), one card: 1 bit a weight of the lm head beside it
+// G9_DRAFT_SHORTLIST=1 (draft_short.h), one card or the tensor split's rank 0: 1 bit a weight of the lm head beside it.
+// The tensor split loads the head on rank 0 only and the draft head runs there, so rank 0 keeps the shortlist beside it
+// and rank 1 (no head of its own) builds none.
 void Qwen35::ds_init() {
     static const bool on = getenv("G9_DRAFT_SHORTLIST") && atoi(getenv("G9_DRAFT_SHORTLIST")) != 0;
     if (!on || !mtp_on_ || o_.share) return;
+    if (ts_rank_ == 1 && !rs_) return;   // the tensor split's rank 1: no lm head of its own
     const std::string name = f_.find("output.weight") ? "output.weight" : "token_embd.weight";
     const char * why = nullptr;
-    if (split_ || rs_ || ts_ || comm_) why = "one card only";
+    if (split_ || rs_ || (comm_ && !ts_)) why = "one card only";
     else if (!draft_short_ok(M(name))) why = "not an lm head it takes (Q4_K, Q5_K, Q6_K, Q8_0 or IQ4_XS, 2048 or 5120 wide)";
     const TensorInfo & t = f_.at(name);
     const size_t need = DraftShort::bytes(t.ne[1], t.ne[0]);
@@ -5909,6 +6108,26 @@ void Qwen35::mtp_upload(const float * rows, int n) {
     memcpy(mpin_[mpi_], rows, bytes);
     G9_CK(hipMemcpyAsync(mtpe_.p, mpin_[mpi_], bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(mpev_[mpi_], st_));
+}
+
+// G9_PF_PIPE: the pinned ring slot for this chunk's embed rows (mtp_upload's mpin_ pattern, same reasons -- hrow_ is
+// pageable and its 20 MB copy holds the host at every chunk edge). The caller fills the slot, uploads from it, and
+// records epev_[epi_]; the slot is handed out again only once that upload has been through it, so a nested prefill (a
+// yield_fn(false) reading another prompt) cannot overwrite an upload in flight either. Falls back to hrow_ once if the
+// pinned pair cannot be had (then the chunk edges block again, as without the switch).
+float * Qwen35::pf_embed_slot() {
+    if (!epin_[0] && epi_ >= 0) {
+        if (pin_upload_pair(epin_, (size_t) pm_ * c_.n_embd * 4)) {
+            for (auto & ev : epev_) { G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming)); G9_CK(hipEventRecord(ev, st_)); }
+        } else {
+            fprintf(stderr, "g9: pf pipe: pinned staging unavailable, chunk embeds stay pageable (G9_PF_PIPE)\n");
+            epi_ = -1;   // do not retry the allocation every chunk
+        }
+    }
+    if (epi_ < 0) return hrow_.data();
+    epi_ ^= 1;
+    G9_CK(hipEventSynchronize(epev_[epi_]));   // its upload two chunks ago
+    return epin_[epi_];
 }
 
 const float * Qwen35::up_rows(const float * rows, int n) {

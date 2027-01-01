@@ -144,6 +144,9 @@ public:
     // the next prefill() calls also write the state after pos tokens (state_regions()' bytes, in order) to dst, without reading the
     // prompt in other chunks: the same bits as without it. pos lies inside the range they read. Dense Qwen on one card (can_capture).
     bool can_capture() const;
+    // the next prefill() ends its chunks at multiples of pchunk() instead of cutting its range into equal ones. A read that starts on
+    // such a multiple, after a read cut the same way, then gives the bits of one read from the start.
+    void grid_next() { grid_ = true; }
     void capture_state(int pos, void * dst, bool host) { cap_pos_ = pos; cap_dst_ = (uint8_t *) dst; cap_host_ = host; cap_done_ = false; }
     bool capture_end() { cap_dst_ = nullptr; return cap_done_; }   // whether it was written (queued on the stream)
     int prefill_min() const { return pf_min_; }                    // shorter ranges run as decode steps do: cutting one changes nothing
@@ -371,6 +374,14 @@ private:
     float * mpin_[2] = {nullptr, nullptr};
     hipEvent_t mpev_[2] = {nullptr, nullptr};
     int mpi_ = 0;
+    // G9_PF_PIPE=1 (off by default): the prefill chunk's embed rows go through the same kind of pinned ring, so the one
+    // host-blocking copy left between two chunks (hrow_ is pageable) is enqueued and left to the stream instead: the far
+    // card's next chunk then queues while the home card still runs the last one (the hop's event pair already orders
+    // everything else; see pf_embed_slot).
+    float * pf_embed_slot();               // the ring slot for this chunk's embed rows (hrow_ if the ring is off)
+    float * epin_[2] = {nullptr, nullptr};
+    hipEvent_t epev_[2] = {nullptr, nullptr};
+    int epi_ = 0;
     DevBuf q8b_;                           // a second q8_1 buffer (fused kernels write it while q8_ is still read)
     DevBuf tkv_, tki_;                     // top-K: per-block candidates (topk_to_host)
     float * tk_mapped_ = nullptr;          // device alias of tk_host_ for small synchronous results
@@ -440,7 +451,8 @@ private:
     // ---- two-card layer split. One object drives both cards: every scratch buffer in reg_ has a copy on each card and
     // swap_side() exchanges them (with the stream and the GEMM) at the split layer; weights and per-layer state live on the
     // card that runs the layer. The head card (home) is the current one between calls, so stream() and every device
-    // pointer the callers read are home's. The residual crosses through pinned host memory (no peer copies).
+    // pointer the callers read are home's. The residual crosses through pinned host memory (G9_SPLIT_P2P=1: one peer
+    // copy, off by default).
     int split_ = 0, dev_far_ = -1, dev_home_ = -1;
     bool far_ = false;                     // the far card's buffers are swapped in
     Weights wf_;                           // the far card's layers
@@ -452,6 +464,8 @@ private:
     int nr_far_ = 0;
     float * xfer_ = nullptr;               // pinned: the residual rows of a hop
     hipEvent_t ev_far_ = nullptr, ev_home_ = nullptr;
+    bool p2p_ = false;                     // G9_SPLIT_P2P: the hop as one peer copy (hop_src_ holds the far side's rows)
+    const void * hop_src_ = nullptr;
     int owner(int il) const { return split_ && il < split_ ? dev_far_ : dev_home_; }
     void swap_side();
     void go_far() { if (split_ && !far_) swap_side(); }
@@ -490,6 +504,7 @@ private:
     hipStream_t far_st() const { return far_ ? st_ : alt_st_; }
     hipStream_t lst(int il) const { return !split_ || (owner(il) == dev_far_) == far_ ? st_ : alt_st_; }   // layer il's card's stream
     int cap_pos_ = -1;             // capture_state
+    bool grid_ = false;            // grid_next
     uint8_t * cap_dst_ = nullptr;
     bool cap_host_ = false, cap_done_ = false;
     DevBuf cap_win_;

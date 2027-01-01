@@ -1,5 +1,6 @@
 #include "fit.h"
 #include "flint.h"
+#include "../models/muse-glimmer/dflash2.h"
 #include "glimmer.h"
 #include "glimmer_ts.h"
 #include "tsplit_cut.h"
@@ -178,15 +179,19 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
 
         // Both ranks hold every slot. Use the loader's head counts for KV, GDN and scratch.
         // The QSA indexer keys and scores depend on idx_dim/pool, not the KV head count.
-        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_type, ckpt_per_slot, mtp_path, 0, c.n_layer, true, nullptr, ctx_given ? n_ctx : 0);
+        // A split context's checkpoints are in system memory (CheckpointStore keeps none on a card when a region is the other's).
+        auto p = fit_qwen_est(f, rs_config(c), load_mtp, kv_type, 0, mtp_path, 0, c.n_layer, true, nullptr, ctx_given ? n_ctx : 0);
         p.weights += fit_extra;
-        // Retain conservative whole weights except for known cuts. Never deduct an unloaded head.
+        // Whole weights less the loader's cuts (rs_cut). Never deduct an unloaded head; a separate MTP file counts whole.
         for (const auto & t : f.tensors()) {
             const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
             if (il >= c.n_layer && (!load_mtp || !mtp_path.empty())) continue;
-            if (t.name == "output.weight" || (!c.moe && il >= 0 && t.n_dims == 2 && t.name.find(".ffn_") != std::string::npos) ||
-                (il >= 0 && il < c.n_layer && t.name.find("_exps.weight") != std::string::npos))
-                p.weights -= mat_bytes(t) / 2;
+            if (t.name == "token_embd.weight") continue;   // counted whole when it is the lm head too
+            if (const TensorSlice s = rs_cut(c, t); s.dim >= 0) {
+                TensorInfo half = t;
+                half.ne[s.dim] /= 2;
+                p.weights -= mat_bytes(t) - mat_bytes(half);
+            }
         }
         int prev = -1;
         G9_CK(hipGetDevice(&prev));
@@ -214,7 +219,7 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, int kv
             FitPlan r[2];
             G9_CK(hipGetDevice(&prev));
             for (int k = 0; k < 2; ++k) {
-                r[k] = fit_qwen_est(f, c, load_mtp, kv_type, ckpt_per_slot, mtp_path, 0, c.n_layer, true, nullptr, n_ctx, k);
+                r[k] = fit_qwen_est(f, c, load_mtp, kv_type, 0, mtp_path, 0, c.n_layer, true, nullptr, n_ctx, k);   // checkpoints: system memory
                 r[k].weights += fit_extra;
                 G9_CK(hipSetDevice(k ? b : a));
                 r[k].free = device_free_bytes(); r[k].total = device_total_bytes();
@@ -366,6 +371,14 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     return p;
 }
 
+// DFlash-2 beside a tensor-split target: split across both cards when G9_DFL_TS=1 and G9_GL_TS_LM=1, else whole on card 0.
+static bool glimmer_drafter_split(int n_taps, bool lm_split, int64_t n_vocab, DFlash2Drafter::Split & s) {
+    if (!lm_split || n_taps < 1 || !DFlash2Drafter::split_on()) return false;
+    s = DFlash2Drafter::split_bytes(n_vocab, true);
+    if (fit_extra < s.whole) s = DFlash2Drafter::split_bytes(n_vocab, false);
+    return fit_extra >= s.whole;
+}
+
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int kv_mode) {
     if (const char * e = getenv("G9_KV"); kv_mode == 0 && e && *e) kv_mode = (int) parse_glimmer_kv(e);
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
@@ -373,8 +386,12 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     FitPlan p;
     p.ink = true;
     size_t lm = 0, big = 0;
+    const char * q4e = getenv("G9_MMQ_Q4V");
+    const bool q4on = !(q4e && !strcmp(q4e, "0"));
+    bool q4v = false;   // prompts repack Q4_K / Q5_K layers in the GEMM's slots (gemm.hip Grp::q4v)
     for (const auto & t0 : f.tensors()) {
         if (glimmer_skip(t0, rank, tied)) continue;
+        q4v = q4v || (q4on && t0.name.rfind("blk.", 0) == 0 && (t0.type == GGML_TYPE_Q4_K || t0.type == GGML_TYPE_Q5_K));
         TensorInfo t = t0;
         if (rank >= 0) {
             const TensorSlice s = glimmer_ts_slice(c0, t0);
@@ -395,12 +412,22 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
     // G9_GL_CKPT_VRAM=n (one card): n checkpoints a slot of that window stay on the card
     if (const char * e = getenv("G9_GL_CKPT_VRAM"); e && rank < 0) p.per_slot += (size_t) std::max(0, atoi(e)) * c.n_swa_layers() * (c.n_swa + T) * row;
-    // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
+    // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0 or halved); taps;
     // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
+    const bool lm_split = rank >= 0 && !tied && glimmer_ts_lm_on() && c.n_vocab % 2 == 0;
+    const size_t lg_bytes = lm_split ? NMAX * (size_t) (c.n_vocab / 2) * 4 : (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4);
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
-    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4) +
-              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
+    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
+              T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + (q4v ? big * 3 / 4 : 0) + SPARE + MISC;   // q4v: 2 slots of 19/16 bytes a weight and 11/8 for the rows on their way
+    // G9_MMQ_Q4S (one card): 16 input columns in fp32 for every row of a layer's Q4_K / Q5_K matrices, and in the two slots (gemm.h Gemm::XC)
+    const char * q4s = getenv("G9_MMQ_Q4S");
+    if (rank < 0 && q4v && !(q4s && !strcmp(q4s, "0"))) p.fixed += (size_t) (c.n_layer + 2) * (2 * F + 2 * HQ + 2 * HK + E) * 16 * 4;
     if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
+    if (DFlash2Drafter::Split s; rank >= 0 && glimmer_drafter_split(n_taps, lm_split, c.n_vocab, s)) {
+        const size_t ring = DFlash2Ctx::bytes() / 2;
+        if (rank == 0) { p.weights -= std::min(fit_extra, s.off0); p.per_slot -= std::min(p.per_slot, ring); }
+        else           { p.weights += s.card1; p.per_slot += ring; }
+    }
     return p;
 }
 
@@ -408,25 +435,26 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
                     int n_slots, int kv_mode) {
     n_slots = std::max(1, n_slots);
     // several slots decode in one pass of up to 64 columns (Glimmer::forward_multi): 40 more rows of logits and attention partials
-    auto wide = [&](FitPlan & p, const GlimmerConfig & cr, bool lm, int nch) {
-        if (n_slots > 1) p.fixed += (size_t) 40 * ((lm ? (size_t) cr.n_vocab * 4 : 0) + (size_t) cr.n_head * nch * (cr.head_dim + 2) * 4);
+    auto wide = [&](FitPlan & p, const GlimmerConfig & cr, size_t lm_vocab, int nch) {
+        if (n_slots > 1) p.fixed += (size_t) 40 * (lm_vocab * 4 + (size_t) cr.n_head * nch * (cr.head_dim + 2) * 4);
     };
     const char * tse = getenv("G9_TSPLIT");
     if (!(tse && *tse)) {
         FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1, kv_mode);
-        wide(p, c, true, 128);
+        wide(p, c, (size_t) c.n_vocab, 128);
         p.free = device_free_bytes();
         p.total = device_total_bytes();
         return fit_ctx(p, std::min(n_ctx, c.n_ctx_train), ctx_given, n_slots, model_path);
     }
     int a = -1, b = -1;
     if (sscanf(tse, "%d,%d", &a, &b) != 2) throw std::runtime_error("G9_TSPLIT=a,b");
+    const bool lm_split = f.find("output.weight") != nullptr && glimmer_ts_lm_on() && c.n_vocab % 2 == 0;
     FitPlan pr[2];
     int prev = 0;
     G9_CK(hipGetDevice(&prev));
     for (int r = 0; r < 2; ++r) {
         pr[r] = fit_glimmer_est(f, c, chunk, n_taps, r, kv_mode);
-        wide(pr[r], glimmer_ts_config(c), r == 0, 256);
+        wide(pr[r], glimmer_ts_config(c), lm_split ? (size_t) (c.n_vocab / 2) : (r == 0 ? (size_t) c.n_vocab : 0), 256);
         G9_CK(hipSetDevice(r ? b : a));
         pr[r].free = device_free_bytes();
         pr[r].total = device_total_bytes();

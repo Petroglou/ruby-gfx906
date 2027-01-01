@@ -1,20 +1,80 @@
 #include "cascade.h"
 #include "dgraph.h"
 #include "gemm.h"
+#include "mmq_iq.h"
 #include "model.h"
 #include "planner.h"
 #include "upload.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <functional>
+#include <map>
+#include <string>
 #include <hip/hip_fp16.h>
 #include <type_traits>
 namespace g9 {
 namespace {
+#define CASCADE_CONST __attribute__((address_space(4)))   // constant memory: uniform reads become scalar loads
 // One 64-lane wave per reduction on gfx906.
 __device__ float sum64(float a) {
     for (int j = 32; j; j >>= 1)
         a += __shfl_xor(a, j, 64);
     return a;
+}
+// Lanes trading values without the LDS: DPP inside a row of 16 lanes, v_readlane from one row to the next. __shfl_xor waits 45 ns
+// for the block's LDS unit each time (measured on an MI50), and a block's waves queue for it.
+template <int C> __device__ __forceinline__ float dpp(float v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), C, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float lane_at(float v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), lane));
+#else
+    return v;
+#endif
+}
+// over the wave's 64 lanes without the LDS: DPP inside a row of 16, v_readlane for the four rows
+template <class F> __device__ __forceinline__ float fold64(float a, F f) {
+    a = f(a, dpp<0xB1>(a));
+    a = f(a, dpp<0x4E>(a));
+    a = f(a, dpp<0x141>(a));
+    a = f(a, dpp<0x128>(a));
+    return f(f(lane_at(a, 0), lane_at(a, 16)), f(lane_at(a, 32), lane_at(a, 48)));
+}
+__device__ __forceinline__ int lane_at(int v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_readlane(v, lane);
+#else
+    return v;
+#endif
+}
+template <int C> __device__ __forceinline__ int dpp(int v) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return __builtin_amdgcn_mov_dpp(v, C, 0xF, 0xF, false);
+#else
+    return v;
+#endif
+}
+// the wave's largest v and its id (of equals the lowest id), in every lane
+__device__ __forceinline__ void best64(float &v, int &id) {
+#define CASCADE_STEP(C) { const float o = dpp<C>(v); const int oi = dpp<C>(id); if (o > v || (o == v && oi < id)) { v = o; id = oi; } }
+    CASCADE_STEP(0xB1) CASCADE_STEP(0x4E) CASCADE_STEP(0x141) CASCADE_STEP(0x128)
+#undef CASCADE_STEP
+    float bv = lane_at(v, 0);
+    int bi = lane_at(id, 0);
+#pragma unroll
+    for (int r = 16; r < 64; r += 16) {
+        const float o = lane_at(v, r);
+        const int oi = lane_at(id, r);
+        if (o > bv || (o == bv && oi < bi)) { bv = o; bi = oi; }
+    }
+    v = bv;
+    id = bi;
 }
 // Only embeddings stay in native GGUF layout for direct graph-safe indexing.
 __device__ float half_at(const unsigned char *p) { return float(*reinterpret_cast<const __half *>(p)); }
@@ -72,8 +132,8 @@ __device__ float readw(const float *w, int t, size_t i) {
     return half_at(b) * scale * q - half_at(b + 2) * minv;
 }
 
-__global__ void embed(float *x, const float *w, int t, const int *tokens) {
-    int id = tokens[blockIdx.y];
+__global__ void embed(float *x, const float *w, int t, const int *tokens, int stride) {   // stride: ints from a row's token to the next
+    int id = tokens[blockIdx.y * stride];
     x += blockIdx.y * 2688;
     int i = blockIdx.x * 64 + threadIdx.x;
     x[i] = readw(w, t, id * 2688 + i);
@@ -127,15 +187,8 @@ __global__ void route(const float *logits, const float *bias, int *ids, float *s
             v = alt;
             id += 64;
         }
-        for (int k = 32; k; k >>= 1) {
-            float q = __shfl_xor(v, k, 64);
-            int r = __shfl_xor(id, k, 64);
-            if (q > v || (q == v && r < id)) {
-                v = q;
-                id = r;
-            }
-        }
-        float s = __shfl(p[id / 64], id % 64, 64);
+        best64(v, id);   // the same pick as six rounds of __shfl_xor: the order of a maximum does not matter
+        float s = lane_at(id / 64 ? p[1] : p[0], id % 64);
         if (l == id % 64)
             p[id / 64] = -INFINITY;
         if (!l)
@@ -212,43 +265,6 @@ __global__ void square(float *x, int n) {
         x[i] = v * v;
     }
 }
-// Scatter into contiguous, independently padded expert rows. The inverse
-// permutation lets the residual sum in the original selection order.
-__global__ void group(const int *ids, int count, int width, int up, int down, int *perm, int *src, int2 *iu,
-                      int2 *idn, int *total) {
-    __shared__ int counts[128], offset[128], begin[128];
-    int e = threadIdx.x;
-    counts[e] = 0;
-    offset[e] = 0;
-    __syncthreads();
-    for (int j = e; j < count; j += 128)
-        atomicAdd(counts + ids[j], 1);
-    __syncthreads();
-    int start = 0;
-    for (int j = 0; j < e; j++)
-        start += (counts[j] + width - 1) / width * width;
-    int end = start + (counts[e] + width - 1) / width * width;
-    begin[e] = start;
-    for (int i = start; i < end; i += up)
-        iu[i / up] = make_int2(e, i);
-    for (int i = start; i < end; i += down)
-        idn[i / down] = make_int2(e, i);
-    for (int i = start + counts[e]; i < end; i++)
-        src[i] = 0;
-    if (e == 127)
-        *total = end;
-    __syncthreads();
-    for (int j = e; j < count; j += 128) {
-        int h = ids[j], r = begin[h] + atomicAdd(offset + h, 1);
-        perm[j] = r;
-        src[r] = j / 6;
-    }
-}
-__global__ void gather(const int *src, const int *x, int *out) {
-    int t = blockIdx.x;
-    for (int i = threadIdx.x; i < 756; i += 256)
-        out[t * 756 + i] = x[src[t] * 756 + i];
-}
 __global__ void conv(float *out, float *past, const float *in, const float *w, const float *b, int batch) {
     // Serialize time within each channel; the projection batch is parallel.
     for (int row = 0; row < batch; row++, in += 10304, out += 6144) {
@@ -279,6 +295,112 @@ __global__ void scan(float *out, float *st, const float *z, const float *x, cons
         if (!threadIdx.x)
             out[i] = (s + x[i] * D[h]) * (z[i] / (1 + expf(-z[i])));
     }
+}
+// The same recurrence for a run of prompt tokens, bit for bit, a head (64 inner channels) a group. A lane is a channel and a wave
+// holds 32 of the head's 128 states in registers, so nothing but the inputs is read per token. scan's sum is a tree over j = 0 .. 63
+// that pairs j with j ^ 32 first and j ^ 1 last: wave w takes the j with j % 4 = w, so it sums whole subtrees and the last two
+// levels meet in LDS, eight rows at a time. scan_order first lays each row's b and c out in that order.
+__global__ void scan_order(float *out, const float *x) {
+    const int g = blockIdx.x, row = blockIdx.y;
+    for (int i = threadIdx.x; i < 256; i += 64) {
+        const int w = i / 64, m = i % 16, part = i / 16 % 4;   // part: b of j, b of j + 64, c of j, c of j + 64
+        out[size_t(row) * 2048 + g * 256 + i] =
+            x[size_t(row) * 6144 + 4096 + 128 * g + 4 * m + w + 64 * (part % 2) + 1024 * (part / 2)];
+    }
+}
+__global__ void __launch_bounds__(256) scan_rows(float *out, float *st, const float *z, const float *x, const float *order,
+                                                 const float *A, const float *D, const float *bias, int batch) {
+    constexpr int rows = 8;
+    __shared__ float part[4][rows][64];
+    typedef const __attribute__((address_space(4))) float *Uniform;
+    const int h = blockIdx.x, g = h / 8, lane = threadIdx.x % 64, i = h * 64 + lane;
+    const int w = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+    float v[32];
+    float *cell = st + 128 * i + w;
+#pragma unroll
+    for (int m = 0; m < 16; m++) {
+        v[m] = cell[4 * m];
+        v[16 + m] = cell[4 * m + 64];
+    }
+    const Uniform in0 = (Uniform)(order + 256 * g + 64 * w);
+    const float a = A[h], b0 = bias[h], d = D[h];
+    for (int r0 = 0; r0 < batch; r0 += rows) {
+        const int n = min(rows, batch - r0);
+        for (int r = 0; r < n; r++) {
+            const size_t row = r0 + r;
+            float dt = z[row * 10304 + 10240 + h] + b0;
+            if (dt < 20)
+                dt = log1pf(expf(dt));
+            const float decay = expf(dt * a), in = x[row * 6144 + i] * dt;
+            const Uniform b = in0 + row * 2048, c = b + 32;
+            float leaf[16];
+#pragma unroll
+            for (int m = 0; m < 32; m++)
+                v[m] = fmaf(v[m], decay, in * b[m]);
+#pragma unroll
+            for (int m = 0; m < 16; m++)
+                leaf[m] = fmaf(v[16 + m], c[16 + m], v[m] * c[m]);
+#pragma unroll
+            for (int step = 8; step; step /= 2)
+#pragma unroll
+                for (int m = 0; m < step; m++)
+                    leaf[m] += leaf[m + step];
+            part[w][r][lane] = leaf[0];
+        }
+        __syncthreads();
+        for (int r = w; r < n; r += 4) {
+            const size_t row = r0 + r;
+            const float s = (part[0][r][lane] + part[2][r][lane]) + (part[1][r][lane] + part[3][r][lane]);
+            const float gate = z[row * 10304 + i];
+            out[row * 4096 + i] = fmaf(x[row * 6144 + i], d, s) * (gate / (1 + expf(-gate)));
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < 16; m++) {
+        cell[4 * m] = v[m];
+        cell[4 * m + 64] = v[16 + m];
+    }
+}
+// A check's top-k without its rows crossing to the host: a row's logits in 512 pieces of 256, each piece's largest value and where
+// it is (of equals the lowest id). A piece with a value that is not finite answers NaN.
+__global__ void top_pieces(const float *logits, float *best, int *where) {
+    const int lane = threadIdx.x, c = blockIdx.x, row = blockIdx.y;
+    const float *x = logits + (size_t)row * 131072 + c * 256;
+    float v = x[lane];
+    int at = lane;
+    bool bad = !isfinite(v);
+#pragma unroll
+    for (int k = 1; k < 4; ++k) {
+        const float u = x[lane + 64 * k];
+        bad |= !isfinite(u);
+        if (u > v) {
+            v = u;
+            at = lane + 64 * k;
+        }
+    }
+    int flag = bad;
+    for (int j = 32; j; j >>= 1) {
+        const float u = __shfl_xor(v, j, 64);
+        const int o = __shfl_xor(at, j, 64);
+        flag |= __shfl_xor(flag, j, 64);
+        if (u > v || (u == v && o < at)) {
+            v = u;
+            at = o;
+        }
+    }
+    if (!lane) {
+        best[row * 512 + c] = flag ? NAN : v;
+        where[row * 512 + c] = c * 256 + at;
+    }
+}
+// pieces[i] = (row, piece): its 256 values to out[i]
+__global__ void top_gather(const float *logits, const int2 *pieces, float *out) {
+    const int2 p = pieces[blockIdx.x];
+    const float *x = logits + (size_t)p.x * 131072 + p.y * 256;
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        out[(size_t)blockIdx.x * 256 + threadIdx.x + 64 * k] = x[threadIdx.x + 64 * k];
 }
 // Online softmax, no positional rotation in Nemotron-H.
 // Eight independent segments per query. Each wave carries an unnormalised
@@ -331,12 +453,166 @@ __global__ void attention(float *out, const float *q, const __half *cache, const
     out[i] = a / d;
     out[i + 64] = b / d;
 }
+// The same attention with a lane a key instead of a lane a value, so no score needs a reduction over the lanes (the reduction is
+// what a key cost above: six __shfl_xor wait 270 ns for the block's LDS unit). A block is one wave with one piece of a kv head's
+// keys for the 16 q heads that share them, so a key is read once and not 16 times. It takes 64 keys at a time: first a lane a key
+// (the scores), then a lane two of the 128 values (the weighted sum). The pieces are cut by the row's position alone, so prefill and
+// graph replay add the keys in the same order. part [row][piece][q head]: 128 unnormalised sums, the maximum, the weight sum.
+// attention_sum adds a row's pieces in order.
+constexpr int PARTS = 128, PART = 130, ROWS = 16;   // ROWS: rows a launch (part holds ROWS * PARTS * 32 * PART floats)
+struct FMax { __device__ __forceinline__ float operator()(float a, float b) const { return fmaxf(a, b); } };
+struct FAdd { __device__ __forceinline__ float operator()(float a, float b) const { return a + b; } };
+__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
+attention_keys(float *__restrict__ part, const float *__restrict__ q, const __half *__restrict__ cache, const int *base, int first) {
+    constexpr int HD = 128, G = 16;
+    __shared__ float weight[64][G];
+    const int kh = blockIdx.x, row = blockIdx.y, piece = blockIdx.z, lane = threadIdx.x;
+    const int n = *base + first + row + 1;
+    const int len = ((n + PARTS - 1) / PARTS + 63) / 64 * 64, j0 = min(n, piece * len), j1 = min(n, j0 + len);
+    float *p = part + (((size_t)row * PARTS + piece) * 32 + kh * G) * PART;
+    if (j0 >= j1) {
+        if (lane < G) {
+            p[lane * PART + HD] = -INFINITY;
+            p[lane * PART + HD + 1] = 0;
+        }
+        return;
+    }
+    const CASCADE_CONST float *qs = (const CASCADE_CONST float *)(q + ((size_t)row * 32 + kh * G) * HD);
+    float a[G][2], m[G], d[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        m[g] = -INFINITY;
+        d[g] = a[g][0] = a[g][1] = 0;
+    }
+    for (int t = j0; t < j1; t += 64) {
+        const int cnt = min(64, j1 - t);
+        const bool mine = lane < cnt;
+        const __half *k = cache + (size_t)(t + (mine ? lane : 0)) * 512 + kh * HD;
+        float s[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+            s[g] = 0;
+        for (int i = 0; i < HD; i += 32) {   // four loads in flight
+            uint4 b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = *(const uint4 *)(k + i + 8 * c);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t h[4] = {b[c].x, b[c].y, b[c].z, b[c].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 f = __half22float2(__builtin_bit_cast(__half2, h[j]));
+#pragma unroll
+                    for (int g = 0; g < G; ++g)
+                        s[g] = fmaf(f.y, qs[g * HD + i + 8 * c + 2 * j + 1], fmaf(f.x, qs[g * HD + i + 8 * c + 2 * j], s[g]));
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float sc = s[g] * 0.08838834765f;
+            const float mx = fmaxf(fold64(mine ? sc : -INFINITY, FMax()), m[g]);
+            const float u = expf(m[g] - mx), e = mine ? expf(sc - mx) : 0.0f;
+            weight[lane][g] = e;
+            d[g] = d[g] * u + fold64(e, FAdd());
+            m[g] = mx;
+            a[g][0] *= u;
+            a[g][1] *= u;
+        }
+        __syncthreads();
+        for (int j = 0; j < 64; j += 4) {   // four keys' loads in flight; a lane holds values 2 lane and 2 lane + 1
+            if (j >= cnt)
+                break;
+            uint32_t b[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                b[c] = ((const uint32_t *)(cache + (size_t)(t + min(j + c, cnt - 1)) * 512 + 256 + kh * HD))[lane];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float2 f = __half22float2(__builtin_bit_cast(__half2, b[c]));
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float e = weight[j + c][g];   // 0 past the last key
+                    a[g][0] = fmaf(f.x, e, a[g][0]);
+                    a[g][1] = fmaf(f.y, e, a[g][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        p[g * PART + 2 * lane] = a[g][0];
+        p[g * PART + 2 * lane + 1] = a[g][1];
+        if (lane < 2)
+            p[g * PART + HD + lane] = lane ? d[g] : m[g];
+    }
+}
+// the pieces of a head and row added in order, four waves a quarter of them each
+__global__ void __launch_bounds__(256) attention_sum(float *out, const float *__restrict__ part, const int *base, int first) {
+    constexpr int HD = 128;
+    __shared__ float l[4], sum[4][HD];
+    const int head = blockIdx.x, row = blockIdx.y, wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+    const int n = *base + first + row + 1, len = ((n + PARTS - 1) / PARTS + 63) / 64 * 64;
+    const int used = (n + len - 1) / len, each = (used + 3) / 4, j0 = min(used, wave * each), j1 = min(used, j0 + each);
+    const float *p = part + ((size_t)row * PARTS * 32 + head) * PART;
+    const size_t step = (size_t)32 * PART;
+    float mx = -INFINITY;
+    for (int j = j0 + lane; j < j1; j += 64)
+        mx = fmaxf(mx, p[j * step + HD]);
+    mx = fold64(mx, FMax());
+    if (!lane)
+        l[wave] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(l[0], l[1]), fmaxf(l[2], l[3]));
+    __syncthreads();
+    float a[2] = {0, 0}, d = 0;
+    for (int j = j0; j < j1; j += 4) {
+        float m[4], t[4], v[4][2];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float *o = p + min(j + c, j1 - 1) * step;
+            m[c] = o[HD];
+            t[c] = o[HD + 1];
+            v[c][0] = o[lane];
+            v[c][1] = o[64 + lane];
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (j + c >= j1)
+                break;
+            const float u = expf(m[c] - mx);
+            d += t[c] * u;
+            a[0] = fmaf(v[c][0], u, a[0]);
+            a[1] = fmaf(v[c][1], u, a[1]);
+        }
+    }
+    if (!lane)
+        l[wave] = d;
+    sum[wave][lane] = a[0];
+    sum[wave][64 + lane] = a[1];
+    __syncthreads();
+    d = l[0] + l[1] + l[2] + l[3];
+    const int i = threadIdx.x;
+    if (i < HD)
+        out[((size_t)row * 32 + head) * HD + i] = (sum[0][i] + sum[1][i] + sum[2][i] + sum[3][i]) / d;
+}
 __global__ void save(__half *dst, const float *src, int batch, const int *pos) {
-    dst += 512 * (*pos);
+    dst += size_t(*pos) * 512;
     int i = blockIdx.x * 64 + threadIdx.x;
     dst[blockIdx.y * 512 + i] = __half(src[(i / 256 * batch + blockIdx.y) * 256 + i % 256]);
 }
 constexpr int recurrent = 4096 * 128 + 6144 * 3;
+constexpr int padded_rows = Cascade::chunk * 6 + 128 * 7;
+constexpr size_t work_main = 131072 + Cascade::chunk * (3 * 2688 + 10304 + 4096 + 18) + (size_t)padded_rows * (1856 + 2688 + 756 + 5) + 4;
+constexpr size_t work_part = (size_t)ROWS * PARTS * 32 * PART;
+// the work buffer after a pass's own buffers: the attention's pieces, a copy of the state for a check, a check's logits
+constexpr size_t snap_floats = (size_t)23 * recurrent;
+constexpr size_t check_snap = (work_main + work_part) * 4;   // bytes into the work buffer
+// behind a check's logits rows, its top-k: [few][512] largest values and their ids, then up to 96 pieces a row and their 256 values
+constexpr int TOP_NP = 512, TOP_MAXP = 96;
+constexpr size_t top_floats = (size_t)Cascade::few * TOP_NP * 2 + (size_t)Cascade::few * TOP_MAXP * (2 + 256);
 } // namespace
 static constexpr char pattern[] = "SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE";
 size_t Cascade::validate(const GGUFFile &f, const ModelConfig &mc, std::vector<const TensorInfo *> &tensors) {
@@ -443,7 +719,15 @@ struct Cascade::Engine {
     std::unique_ptr<Gemm> gemm;
     DGraphs graph;
     DStepBuf step;
-    bool wide, even, mixed;
+    std::map<std::string, double> laps;   // G9_CASCADE_PROF: ms a section of a prompt pass
+    std::chrono::steady_clock::time_point lap_t;
+    long lap_n = 0;
+    const bool prof = getenv("G9_CASCADE_PROF") && atoi(getenv("G9_CASCADE_PROF"));
+    // G9_CASCADE_CHECK_GROUP=0: a check's experts a row, as a decode step. G9_CASCADE_CHECK_SCAN=0: its scan through memory.
+    const bool check_group = !getenv("G9_CASCADE_CHECK_GROUP") || atoi(getenv("G9_CASCADE_CHECK_GROUP")) != 0;
+    const bool check_scan = !getenv("G9_CASCADE_CHECK_SCAN") || atoi(getenv("G9_CASCADE_CHECK_SCAN")) != 0;
+    bool narrow = true;   // every expert matrix has the two-column item kernels
+    bool wide, even, mixed, keys, full;   // full: fp32 for the prompt's matrices that are not quantized (ssm_out)
     Engine(const GGUFFile &f) {
         auto &emb = f.at("token_embd.weight");
         // The mixed Q5_0/Q5_1 family needs separate affine offsets. Uniform
@@ -488,19 +772,23 @@ struct Cascade::Engine {
                 l.affine = mixed && l.down->L.type == GGML_TYPE_Q5_1;
                 l.upWidth = mv_q8_items_nt(*l.up);
                 l.downWidth = mv_q8_items_nt(*l.down);
+                narrow = narrow && mv_q8_items_w_ok(*l.up) && mv_q8_items_w_ok(*l.down);
                 if (!l.upWidth || !l.downWidth || l.upWidth > 8 || l.downWidth > 8)
                     throw std::runtime_error("Cascade needs packed expert weights");
             }
         }
         step.alloc();
         input.alloc(chunk * 4);
+        full = !getenv("G9_CASCADE_SSM_OUT_F32") || atoi(getenv("G9_CASCADE_SSM_OUT_F32")) != 0;
+        keys = !getenv("G9_CASCADE_KEYS") || atoi(getenv("G9_CASCADE_KEYS")) != 0;   // attention_keys; 0: the attention of 2.2.4
         G9_CK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-        // Wide GEMM is opt-in: its activation arithmetic differs from the
-        // decode kernels. Default packed batches preserve byte-exact replay.
-        wide = getenv("G9_CASCADE_GEMM") && atoi(getenv("G9_CASCADE_GEMM"));
+        // Runs of 16 tokens and more go through the prompt kernels, which round differently from the decode kernels, as on the
+        // other models. G9_CASCADE_GEMM=0: every row bit for bit as decode() computes it.
+        wide = !getenv("G9_CASCADE_GEMM") || atoi(getenv("G9_CASCADE_GEMM")) != 0;
         if (wide) {
             try {
                 gemm = std::make_unique<Gemm>(stream);
+                gemm->set_even(even);
             } catch (...) {
                 (void)hipStreamDestroy(stream);
                 throw;
@@ -508,6 +796,8 @@ struct Cascade::Engine {
         }
     }
     ~Engine() {
+        for (auto &[k, v] : laps)
+            fprintf(stderr, "cascade: %-22s %9.1f ms, %.3f ms a token\n", k.c_str(), v, v / std::max(1L, lap_n));
         graph.invalidate();
         gemm.reset();
         if (stream)
@@ -533,6 +823,8 @@ Cascade::Cascade(const GGUFFile &f, int ctx) : capacity(ctx) {
 Cascade::~Cascade() {
     if (engine)
         (void)hipStreamSynchronize(engine->stream);
+    if (top_host)
+        (void)hipHostFree(top_host);
 }
 void Cascade::reset() {
     history.clear();
@@ -560,6 +852,121 @@ void Cascade::read(const int32_t *tokens, int n, bool logits) {
         if (tokens[i] < 0 || tokens[i] >= n_vocab())
             throw std::out_of_range("Cascade token");
     forward(tokens, n, logits);
+}
+void Cascade::check(const int32_t *tokens, int n) {
+    if (n < 1 || n > few || size_t(n) > capacity - history.size())
+        throw std::invalid_argument("Cascade check length");
+    for (int i = 0; i < n; i++)
+        if (tokens[i] < 0 || tokens[i] >= n_vocab())
+            throw std::out_of_range("Cascade token");
+    if (state.n != snap_floats * 4)
+        throw std::logic_error("Cascade state size");
+    G9_CK(hipMemcpyAsync(work.as<char>() + check_snap, state.p, state.n, hipMemcpyDeviceToDevice, engine->stream));
+    checked.assign(tokens, tokens + n);
+    forward(tokens, n, true, true);
+}
+void Cascade::keep(int n) {
+    const int read = (int)checked.size();
+    if (n < 1 || n > read)
+        throw std::invalid_argument("Cascade keep");
+    if (n < read) {   // the state as it was before the check, then the kept tokens again
+        history.resize(history.size() - read);
+        G9_CK(hipMemcpyAsync(state.p, work.as<char>() + check_snap, state.n, hipMemcpyDeviceToDevice, engine->stream));
+        forward(checked.data(), n, false);
+    }
+    checked.clear();
+}
+void Cascade::check_logits_to_host(float *dest, int row) {
+    G9_CK(hipMemcpyAsync(dest, work.as<char>() + check_snap + snap_floats * 4 + (size_t)row * 131072 * 4, 131072 * 4, hipMemcpyDeviceToHost, engine->stream));
+    G9_CK(hipStreamSynchronize(engine->stream));
+    for (int i = 0; i < n_vocab(); i++)
+        if (!std::isfinite(dest[i]))
+            throw std::runtime_error("Cascade nonfinite logits");
+}
+// The card finds each row's 512 piece maxima; the host then needs only the pieces that can hold one of the K largest: those whose
+// maximum reaches the K-th largest maximum. Same picks as a scan of the whole row: the largest first, of equals the lower id first.
+void Cascade::topk(int rows, int K, int32_t *ids, float *vals) {
+    if (rows < 1 || rows > few || K < 1 || K > 64)
+        throw std::invalid_argument("Cascade top-k");
+    auto &e = *engine;
+    constexpr int NP = TOP_NP, MAXP = TOP_MAXP;   // pieces a row; pieces a row the host may ask for
+    if (!top_host)
+        G9_CK(hipHostMalloc((void **)&top_host, (size_t)few * 131072 * 4, hipHostMallocDefault));
+    const float *logits = (const float *)(work.as<char>() + check_snap + snap_floats * 4);
+    float *best = (float *)logits + (size_t)few * 131072, *bh = top_host;
+    int *where = (int *)(best + few * NP), *wh = (int *)(bh + few * NP);
+    top_pieces<<<dim3(NP, rows), 64, 0, e.stream>>>(logits, best, where);
+    G9_CK(hipMemcpyAsync(bh, best, (size_t)few * NP * 8, hipMemcpyDeviceToHost, e.stream));
+    G9_CK(hipStreamSynchronize(e.stream));
+    for (int i = 0; i < rows * NP; i++)
+        if (!std::isfinite(bh[i]))
+            throw std::runtime_error("Cascade nonfinite logits");
+    if (K == 1) {
+        for (int r = 0; r < rows; r++) {
+            int c = 0;
+            for (int i = 1; i < NP; i++)
+                if (bh[r * NP + i] > bh[r * NP + c])
+                    c = i;
+            ids[r] = wh[r * NP + c];
+            vals[r] = bh[r * NP + c];
+        }
+        return;
+    }
+    int2 *ph = (int2 *)(wh + few * NP);
+    float *vh = (float *)(ph + few * MAXP);
+    int n = 0, first[few + 1];
+    bool whole = false;
+    for (int r = 0; r < rows && !whole; r++) {
+        float m[NP];
+        std::copy(bh + r * NP, bh + (r + 1) * NP, m);
+        std::nth_element(m, m + K - 1, m + NP, std::greater<float>());
+        const float t = m[K - 1];
+        first[r] = n;
+        for (int i = 0; i < NP; i++)
+            if (bh[r * NP + i] >= t) {
+                if (n - first[r] == MAXP) {
+                    whole = true;
+                    break;
+                }
+                ph[n++] = make_int2(r, i);
+            }
+    }
+    first[rows] = n;
+    if (whole) {   // many equal values: the rows themselves
+        G9_CK(hipMemcpyAsync(top_host, logits, (size_t)rows * 131072 * 4, hipMemcpyDeviceToHost, e.stream));
+        G9_CK(hipStreamSynchronize(e.stream));
+    } else {
+        int2 *pd = (int2 *)(where + few * NP);
+        float *vd = (float *)(pd + few * MAXP);
+        G9_CK(hipMemcpyAsync(pd, ph, (size_t)n * 8, hipMemcpyHostToDevice, e.stream));
+        top_gather<<<n, 64, 0, e.stream>>>(logits, pd, vd);
+        G9_CK(hipMemcpyAsync(vh, vd, (size_t)n * 256 * 4, hipMemcpyDeviceToHost, e.stream));
+        G9_CK(hipStreamSynchronize(e.stream));
+    }
+    for (int r = 0; r < rows; r++) {
+        float *v = vals + (size_t)r * K;
+        int32_t *id = ids + (size_t)r * K;
+        int k = 0;   // v[0 .. k) sorted, the largest first, of equals the lower id first
+        auto take = [&](const float *lg, int from, int count) {
+            for (int i = 0; i < count; i++) {
+                const float x = lg[i];
+                if (k == K && x <= v[K - 1])
+                    continue;
+                int j = k < K ? k++ : K - 1;
+                for (; j > 0 && v[j - 1] < x; j--) {
+                    v[j] = v[j - 1];
+                    id[j] = id[j - 1];
+                }
+                v[j] = x;
+                id[j] = from + i;
+            }
+        };
+        if (whole)
+            take(top_host + (size_t)r * 131072, 0, 131072);
+        else
+            for (int i = first[r]; i < first[r + 1]; i++)
+                take(vh + (size_t)i * 256, ph[i].y * 256, 256);
+    }
 }
 void Cascade::rewind(size_t pos) {
     if (pos > history.size())
@@ -600,29 +1007,53 @@ void Cascade::decode(int32_t token) {
         throw std::out_of_range("Cascade token or position");
     forward(&token, 1, true);
 }
-void Cascade::forward(const int32_t *tokens, int batch, bool output) {
+void Cascade::forward(const int32_t *tokens, int batch, bool output, bool all) {
     auto &e = *engine;
     auto stream = e.stream;
     int pos = history.size();
     // DStepBuf is ordered by the stream. This avoids a pageable host
     // copy racing the first kernel in a replayed graph.
-    e.step.set(stream, 0, tokens[0], pos);
-    if (batch > 1)
+    const bool small = batch <= few;   // a graph can hold it: the tokens in the step's slots, the experts without a host round trip
+    if (small && batch > 1) {
+        int at[few];
+        for (int i = 0; i < batch; i++)
+            at[i] = pos + i;
+        e.step.set_n(stream, batch, tokens, at);
+    } else
+        e.step.set(stream, 0, tokens[0], pos);
+    // A few rows share experts (8 rows of a check: 56 % of their 48 picks are distinct, 83 % for 2 rows): the prompt's grouping with
+    // items of two rows, for an expert's weights to cross the memory once. It asks the host for the item count, so no graph.
+    const bool grouped = !small || (batch > 1 && e.check_group && e.narrow);
+    if (!small)
         G9_CK(hipMemcpyAsync(e.input.p, tokens, batch * 4, hipMemcpyHostToDevice, stream));
     auto run = [&] {
         // Each expert wastes at most seven rows when both item widths are
         // powers of two <= 8. Only real rows appear in the inverse map.
-        constexpr int padded = chunk * 6 + 128 * 7;
+        constexpr int padded = padded_rows;
         auto logits = work.as<float>(), x = logits + 131072, y = x + chunk * 2688, z = y + chunk * 2688,
              a = z + chunk * 2688, b = a + chunk * 10304, c = b + padded * 1856, qbuf = c + padded * 2688,
              tmp = qbuf + chunk * 4096, scores = tmp + padded * 756;
         int *ids = (int *)(scores + 6 * chunk), *perm = ids + 6 * chunk, *src = perm + 6 * chunk,
-            *used = src + padded;
-        auto iu = reinterpret_cast<int2 *>(used + 2), idn = iu + padded;
-        static_assert((131072 + chunk * (3 * 2688 + 10304 + 4096 + 18) + padded * (1856 + 2688 + 756 + 5) + 2) *
-                          4 <=
-                      scratch_bytes);
+            *used = src + padded;   // group_rows' three totals
+        auto iu = reinterpret_cast<int2 *>(used + 4), idn = iu + padded;
+        // behind them: attention_keys' pieces, then a check's copy of the state, its logits and its top-k
+        static_assert(check_snap + (snap_floats + (size_t)few * 131072 + top_floats) * 4 <= scratch_bytes);
+        float *part = logits + work_main;
         const int *base = e.step.pos();
+        const bool prof = e.prof && batch > 1;
+        auto lap = [&](const char *what) {
+            if (!prof)
+                return;
+            G9_CK(hipStreamSynchronize(stream));
+            const auto now = std::chrono::steady_clock::now();
+            e.laps[what] += std::chrono::duration<double, std::milli>(now - e.lap_t).count();
+            e.lap_t = now;
+        };
+        if (prof) {
+            G9_CK(hipStreamSynchronize(stream));
+            e.lap_t = std::chrono::steady_clock::now();
+            e.lap_n += batch;
+        }
         auto quant = [&](float *in, float *out, int cols, int rows, bool relu = false) {
             int count = cols * rows;
             auto dst = reinterpret_cast<Activation *>(out);
@@ -638,7 +1069,10 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         };
         auto dense = [&](const DevMat *m, float *dst, float *in, int nt, bool ready = false) {
             if (nt >= 16 && e.wide) {
-                e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
+                if (e.full && !m->quant())
+                    e.gemm->run_f32(*m, in, m->L.K, dst, m->L.N, nt);
+                else
+                    e.gemm->run(*m, in, m->L.K, dst, m->L.N, nt);
                 return;
             }
             if (!m->quant()) {
@@ -656,18 +1090,27 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
         };
         if (batch >= 16 && e.wide)
             e.gemm->begin();
-        embed<<<dim3(42, batch), 64, 0, stream>>>(x, e.embedding.as<float>(), e.type,
-                                                  batch == 1 ? e.step.tok() : e.input.as<int>());
+        embed<<<dim3(42, batch), 64, 0, stream>>>(x, e.embedding.as<float>(), e.type, small ? e.step.tok() : e.input.as<int>(),
+                                                  small ? int(sizeof(DStepSlot) / 4) : 1);
         auto st = state.as<float>();
         auto cache = kv.as<__half>();
         for (auto &l : e.layers) {
             norm<<<batch, 64, 0, stream>>>(y, x, l.norm, 2688);
+            lap("norm");
             if (l.in) {
                 dense(l.in, a, y, batch);
+                lap("S in");
                 conv<<<96, 64, 0, stream>>>(b, st, a + 4096, l.conv, l.bias, batch);
-                scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
+                lap("S conv");
+                if (batch >= 16 || (all && batch > 1 && e.check_scan)) {   // the same sums as scan's, bit for bit
+                    scan_order<<<dim3(8, batch), 64, 0, stream>>>(y, b);
+                    scan_rows<<<64, 256, 0, stream>>>(c, st + 6144 * 3, a, b, y, l.a, l.d, l.dt, batch);
+                } else
+                    scan<<<4096, 64, 0, stream>>>(c, st + 6144 * 3, a, b, l.a, l.d, l.dt, batch);
+                lap("S scan");
                 norm<<<8 * batch, 64, 0, stream>>>(b, c, l.groupNorm, 512, 8);
                 dense(l.out, z, b, batch);
+                lap("S out");
                 st += recurrent;
             } else if (l.q) {
                 if (batch >= 16 && e.wide) {
@@ -683,14 +1126,27 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                         dense(l.v, b + 256 * batch, y, batch, true);
                     }
                 }
+                lap("A qkv");
                 save<<<dim3(8, batch), 64, 0, stream>>>(cache, b, batch, base);
-                attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                if (e.keys)
+                    for (int r = 0; r < batch; r += ROWS) {
+                        const int nr = std::min(ROWS, batch - r);
+                        attention_keys<<<dim3(2, nr, PARTS), 64, 0, stream>>>(part, a + (size_t)r * 4096, cache, base, r);
+                        attention_sum<<<dim3(32, nr), 256, 0, stream>>>(c + (size_t)r * 4096, part, base, r);
+                    }
+                else if (batch >= 16 && e.wide)
+                    e.gemm->attn(a, cache, cache + 256, nullptr, c, batch, pos, 32, 2, 128, 0.08838834765f, 0, 512, 128);
+                else
+                    attention<<<dim3(32, batch), 512, 0, stream>>>(c, a, cache, base);
+                lap("A attention");
                 dense(l.out, z, c, batch);
+                lap("A out");
                 cache += capacity * 512;
             } else {
                 router<<<dim3(128, batch), 64, 0, stream>>>(a, y, l.router);
                 route<<<batch, 64, 0, stream>>>(a, l.correction, ids, scores);
                 quant(y, qbuf, 2688, batch);
+                lap("E router");
                 if (l.affine) {
                     if (l.up->L.type == GGML_TYPE_Q5_1)
                         affine_dot<<<dim3(1856 / 8, 6 * batch), 64, 0, stream>>>(l.up->d, (Activation *)qbuf, b,
@@ -706,42 +1162,67 @@ void Cascade::forward(const int32_t *tokens, int batch, bool output) {
                                                                                  1856, 2688, ids, false);
                     else
                         mv_q8_ids(*l.down, ids, batch * 6, tmp, 58, c, 2688, stream);
-                } else if (batch == 1) {
-                    mv_q8_ids(*l.up, ids, 6, qbuf, 0, b, 1856, stream);
-                    quant(b, tmp, 1856, 6, true);
-                    mv_q8_ids(*l.down, ids, 6, tmp, 1856 / 32, c, 2688, stream);
+                } else if (!grouped) {   // a row's six experts as a decode step takes them
+                    for (int j = 0; j < batch; j++)
+                        mv_q8_ids(*l.up, ids + 6 * j, 6, (Activation *)qbuf + 84 * j, 0, b + 6 * j * 1856, 1856, stream);
+                    quant(b, tmp, 1856, 6 * batch, true);
+                    mv_q8_ids(*l.down, ids, 6 * batch, tmp, 1856 / 32, c, 2688, stream);
                 } else {
-                    int width = std::max(l.upWidth, l.downWidth), n = 0;
-                    group<<<1, 128, 0, stream>>>(ids, 6 * batch, width, l.upWidth, l.downWidth, perm, src, iu, idn,
-                                                 used);
-                    G9_CK(hipMemcpyAsync(&n, used, 4, hipMemcpyDeviceToHost, stream));
+                    // a check: items of two rows of the decode kernels' arithmetic, and no padding past that
+                    const bool fast = batch >= 16 && e.wide;
+                    const int pad = small ? 2 : 8;
+                    const auto up = small ? ExpertItems{2, false} : expert_items(*l.up, fast);
+                    const auto down = small ? ExpertItems{2, false} : expert_items(*l.down, fast);
+                    auto experts = [&](const DevMat &w, ExpertItems it, int2 *items, int count, int ys, float *out, int os) {
+                        return small ? mv_q8_items_w(w, (int *)items, count, tmp, ys, out, os, stream, it.width)
+                                     : run_expert_items(w, it, (int *)items, count, tmp, ys, out, os, stream);
+                    };
+                    int n[3] = {};
+                    group_rows(ids, 6 * batch, 6, 128, up, down, perm, src, (int *)iu, (int *)idn, used, stream, pad);
+                    G9_CK(hipMemcpyAsync(n, used, sizeof n, hipMemcpyDeviceToHost, stream));
                     G9_CK(hipStreamSynchronize(stream));
-                    if (n < batch * 6 || n > padded || n % width)
+                    if (n[0] < batch * 6 || n[0] > padded || n[0] % pad || n[1] < 1 || n[2] < 1)
                         throw std::runtime_error("Cascade invalid expert group size");
-                    gather<<<n, 256, 0, stream>>>(src, (int *)qbuf, (int *)tmp);
-                    mv_q8_items(*l.up, (int *)iu, n / l.upWidth, tmp, 2688 / 32, b, 1856, stream);
-                    quant(b, tmp, 1856, n, true);
-                    mv_q8_items(*l.down, (int *)idn, n / l.downWidth, tmp, 1856 / 32, c, 2688, stream);
+                    lap("E group");
+                    gather_rows(src, qbuf, tmp, 756, n[0], stream);
+                    bool ran = experts(*l.up, up, iu, n[1], 2688 / 32, b, 1856);
+                    lap("E experts up");
+                    quant(b, tmp, 1856, n[0], true);
+                    ran &= experts(*l.down, down, idn, n[2], 1856 / 32, c, 2688);
+                    lap("E experts down");
+                    if (!ran)
+                        throw std::runtime_error("Cascade expert layout refused");
                 }
                 dense(l.sharedUp, a, y, batch, true);
+                lap("E shared up");
                 if (batch >= 16 && e.wide)
                     square<<<(batch * 3712 + 255) / 256, 256, 0, stream>>>(a, batch * 3712);
                 else
                     quant(a, qbuf, 3712, batch, true);
                 dense(l.sharedDown, z, a, batch, true);
+                lap("E shared down");
             }
             residual<<<dim3(42, batch), 64, 0, stream>>>(x, z, l.up ? c : nullptr, scores,
-                                                         batch > 1 && !l.affine ? perm : nullptr);
+                                                         grouped && !l.affine ? perm : nullptr);
+            lap("residual");
         }
-        if (output) {
+        if (output && all) {   // a check: every row's logits
+            norm<<<batch, 64, 0, stream>>>(y, x, e.finalNorm, 2688);
+            dense(e.head, logits + work_main + work_part + snap_floats, y, batch);
+        } else if (output) {
             norm<<<1, 64, 0, stream>>>(y, x + (batch - 1) * 2688, e.finalNorm, 2688);
             dense(e.head, logits, y, 1);
         }
     };
-    if (batch == 1 && DGraphs::enabled())
-        e.graph.launch(DGraphs::key(1, output ? 1 : 0), stream, run);
+    if (small && !grouped && !e.prof && DGraphs::enabled())
+        e.graph.launch(DGraphs::key(batch, (output ? 1 : 0) | (all ? 2 : 0)), stream, run);
     else
         run();
+    if (e.prof && batch > 1) {
+        fprintf(stderr, "cascade: ---- after %ld tokens\n", e.lap_n);
+        for (auto &[k, v] : e.laps)
+            fprintf(stderr, "cascade: %-22s %9.1f ms, %.3f ms a token\n", k.c_str(), v, v / std::max(1L, e.lap_n));
+    }
     G9_CK(hipGetLastError());
     history.insert(history.end(), tokens, tokens + batch);
 }

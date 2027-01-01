@@ -52,6 +52,8 @@
 //                             columns of a sequence, QK and PV in packed fp16; at most 128 chunks a column unless G9_GL_NCH is
 //                             set. 0: k_gl_attn (a column a block). Either way forward_n and forward_multi == decode() bit for
 //                             bit; the two kernels' logits differ in the last bits.
+//   G9_GL_TS_LM (0)           1: tensor split divides output.weight across both cards; same logits and argmax / top-k, bit
+//                             for bit, halving lm_head work and freeing half of output.weight on card 0.
 //   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc).
 #pragma once
 #include <functional>
@@ -110,7 +112,14 @@ public:
     hipStream_t stream() const { return st_; }
     hipStream_t peer_stream() const;                  // rank 1's stream (null when not tensor-split)
     bool tsplit() const { return comm_ != nullptr; }
+    bool lm_split() const { return lm_split_; }
     int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
+    int peer_device() const;                          // rank 1's card (-1 when not tensor-split)
+    int64_t v_loc_rank(int rank) const;               // lm_head rows on rank (0 or 1)
+    int64_t v_off_rank(int rank) const;               // vocab offset of rank's lm_head slice
+    void ts_sum_ext(int rank, float * x, size_t n, hipStream_t st);   // external all-reduce over GlTsComm (e.g. tensor-split DFlash-2)
+    void ts_exec(const std::function<void()> & f0, const std::function<void()> & f1);
+    void lm_head_local_rank(int rank, const float * d_h, const void * hq8, int n, float * d_out, int64_t ld, hipStream_t st);
     GlimmerKvMode kv_mode() const { return kv_; }
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
 
@@ -170,7 +179,7 @@ public:
     // rings can still go back to (min_rewind_of). The rows are the same bytes as from's (g9-gen --check-copy).
     void copy_seq(int from, int n, bool rings = true);
 
-    // ---- prefill: n tokens at n_past .., committed, in chunks of pchunk() (fewer than G9_PF_MIN (25) tokens: forward_n's
+    // ---- prefill: n tokens at n_past .., committed, in chunks of pchunk() (fewer than G9_PF_MIN (pf_min()) tokens: forward_n's
     // matvecs). all_logits (host, n x n_vocab floats, optional): every token's logits. Returns the last token's device logits.
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr);
     const float * prefill_embd(const float * rows, int n, float * all_logits = nullptr);   // host rows [n][n_embd]
@@ -198,9 +207,13 @@ public:
 
     // ---- DFlash2 feature taps (phase 2)
     void set_tap_layers(std::vector<int> layers);           // <= MAX_TAPS layer indices (input of each), in drafter order
-    void set_tap_enabled(bool on) { tap_on_ = on; }         // false: skip tap copies & on_tap (e.g. prefill chunks past drafter window)
+    void set_tap_enabled(bool on);                          // false: skip tap copies & on_tap (e.g. prefill chunks past drafter window)
+    void set_tap_both(bool on);                             // tensor split: capture taps on rank 1 as well (for tensor-split DFlash-2)
+    void set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn);
     const std::vector<int> & tap_layers() const { return taps_; }
     const float * tap_buffer() const;                       // home card, [tap_rows()][n_taps * n_embd] of the last pass
+    const float * tap_buffer_rank(int rank) const;          // rank 0 or 1's tap buffer
+    int tap_max_rows() const { return T_; }
     int tap_rows() const { return tap_n_; }
     int tap_pos0() const { return tap_p0_; }                // position of tap row 0
     // after each pass is queued on stream(): (device rows, rows, first position). Stream-ordered: read them on stream().
@@ -227,14 +240,20 @@ private:
     bool mv_exact() const { return batch_layout_ok_ && w4min_ == 1 && vgemm_ == 0; }
     const float * pass_head(int nt, int lm, float * host);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
+    void argmax_local(int n, int32_t * ids, float * vals);
+    void topk_local(const float * src, int nrows, int K, int32_t * ids, float * vals);
+    void lm_head_local(const float * d_h, const void * hq8, int n, float * d_out, int64_t ld, hipStream_t st);
     void upload_rows(const float * rows, int nt);
     void layer(int il, int nt, int p0, bool gemm, bool pf_f16);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
     void attn_dec(int il, int nt, int p0);    // nt <= nb_: split-K attention (decode / verify / a matvec pass)
     void attn_pf(int il, int nt, int p0);     // prefill chunk: K-tiled online-softmax rocBLAS
     void attn_pf_h(int il, int nt, int p0, const void * q_scaled, const void * fg_gate, int64_t fg_stride, int64_t gate_off, void * ao_h);
+    int pf_min() const;   // prefill() below this many tokens: passes of NMAX columns
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
+    GlRecOut recs(int64_t K, int nt);
+    bool recs_of(const void * xq, int64_t K, int nt);
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: ring_ for its rows and sbase_ for what remains valid
     int swa_ring_of(int p0, int nt, int & sbase) const;   // the same for a sequence whose oldest held position is sbase: its wrap
@@ -251,13 +270,15 @@ private:
     hipStream_t st_ = nullptr;
     std::unique_ptr<Gemm> gemm_;
     void * blas_ = nullptr;                   // rocblas_handle (prefill attention)
-    int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = 25;
+    int n_past_ = 0, last_n_ = 0, pm_ = 512, pf_min_ = -1;
     int nb_ = NMAX;                           // rows a matvec pass at most (NMAX .. BMAX)
     bool batch_layout_ok_ = false;                     // eligible layer layout for multi-sequence decode
     // tensor split: rank 0 owns ts_ (the comm, rank 1's object, its worker); comm_ is set on both
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;
     int rank_ = 0, dev_ = 0;
+    bool lm_split_ = false;
+    int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / 2 under lm_split_) and vocab offset
     // pipeline.inc: prompt reading as a pipeline of two cards (rank 0 owns pipe_; a stage's other half is an object of layers
     // lo_ .. hi_ - 1 only)
     std::unique_ptr<GlPipe> pipe_;
@@ -319,12 +340,19 @@ private:
     size_t att_budget_ = 0;
     int attn_bk_ = 1024;                      // G9_GL_ATTN_BK: key tile size for prefill attention
     bool attn_f16_ = true, pf_f16_ = true, attn_dec_f16_ = true;
-    DevBuf lmq8_;                             // lm_head_raw: q8_1 rows of its input
+    DevBuf lmq8_, lmf32_, lmraw_;             // lm_head_raw: q8_1 / f32 input rows and rank 1 output staging
     int lmq8_rows_ = 0;
+    hipEvent_t lm_ev_ = nullptr;              // lm_head_raw cross-card handoff (created on this rank's card)
+    int lm_hop_ = -1;                         // its copies between the cards go through host memory: -1 not decided yet
+    void * lmh_in_ = nullptr, * lmh_out_ = nullptr;   // pinned: the input rows, rank 1's output
+    size_t lmh_in_n_ = 0, lmh_out_n_ = 0;
+    int64_t rec_K_ = 0;                       // w4y_ holds the records of q8_ (rec_nt_ columns of rec_K_ values); 0: no
+    int rec_nt_ = 0;
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
     int w4min_ = 1, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM
-    DevBuf amax_, tkv_, tki_;                 // argmax / top-k scratch
+    DevBuf amax_, amax_val_, tkv_, tki_;      // argmax / top-k scratch
     int * amax_h_ = nullptr;                  // pinned
+    float * amax_val_h_ = nullptr;            // pinned (rank-local max values under lm_split_)
     float * tkv_h_ = nullptr;                 // pinned top-k readback (NMAX x 64)
     int32_t * tki_h_ = nullptr;
     int tk_nb_ = 0;
@@ -333,7 +361,8 @@ private:
     std::vector<int> tap_of_;                 // layer -> tap index (-1)
     DevBuf tapb_;
     int tap_n_ = 0, tap_p0_ = 0;
-    bool tap_on_ = true;
+    bool tap_on_ = true, tap_both_ = false;
+    std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank_;
 };
 
 } // namespace g9

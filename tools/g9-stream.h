@@ -9,6 +9,7 @@
 // tool call was sent. Which steps saw those bytes does not matter.
 #pragma once
 #include "chat.h"
+#include "unicode.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -94,24 +95,52 @@ struct KeepAlive {
     ~KeepAlive() { stop(); }
 };
 
+// A template without a parser: all of the text is the content. Text that is not whole, valid UTF-8 still goes through the parser,
+// which leaves out a cut character and puts U+FFFD for a broken one (a raw one would end the stream's JSON).
+inline common_chat_msg content_only_parse(const std::string & text, bool partial, const common_chat_parser_params & pp) {
+    for (size_t i = 0; i < text.size();) {
+        if ((unsigned char) text[i] < 0x80) { ++i; continue; }
+        const auto r = common_parse_utf8_codepoint(text, i);
+        if (r.status != utf8_parse_result::SUCCESS) return common_chat_parse(common_chat_input(text), partial, pp);
+        i += r.bytes_consumed;
+    }
+    common_chat_msg m;
+    m.role = "assistant";
+    m.content = pp.generation_prompt.text + text;
+    return m;
+}
+
 struct StreamGuard {
     common_chat_msg prev;       // what the client has
     bool warned = false;
+    std::string last_partial_text;
+    common_chat_msg last_partial_msg;
+    bool has_last_partial = false;
     // optional, from a parser that knows its own delimiters (Inkling): the offset just past the last block close it
     // consumed in the reply (npos: none). Used only when the final step's parse was taken; text up to there is read.
     std::function<size_t(const std::string &)> consumed_end;
 
     template <class Parse>      // parse(text, partial) -> common_chat_msg, may throw
     std::vector<common_chat_msg_diff> step(const std::string & text, bool final, Parse && parse) {
+        if (!final && has_last_partial && text == last_partial_text) return {};
         std::vector<common_chat_msg_diff> d;
         common_chat_msg cur;
         bool ok = false;
         try { cur = parse(text, !final); ok = !goes_back(cur); } catch (const std::exception &) {}
+        if (!final && ok) {
+            last_partial_text = text;
+            last_partial_msg = cur;
+            has_last_partial = true;
+        }
         if (final) {   // the lenient parser often still reads a call the strict one rejects or loses
-            try {
-                common_chat_msg alt = parse(text, true);
-                if (!goes_back(alt) && (!ok || richer(alt, cur))) { cur = alt; ok = true; }
-            } catch (const std::exception &) {}
+            if (has_last_partial && text == last_partial_text) {
+                if (!goes_back(last_partial_msg) && (!ok || richer(last_partial_msg, cur))) { cur = last_partial_msg; ok = true; }
+            } else {
+                try {
+                    common_chat_msg alt = parse(text, true);
+                    if (!goes_back(alt) && (!ok || richer(alt, cur))) { cur = alt; ok = true; }
+                } catch (const std::exception &) {}
+            }
         }
         if (ok) {
             try { d = common_chat_msg_diff::compute_diffs(prev, cur); prev = cur; }

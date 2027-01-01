@@ -13,6 +13,7 @@
 //   Calib      the chance that a draft is kept given the ones before it were, by the drafter's own confidence: measured
 //   Rate       lambda: tokens and ms of the recent passes
 //   Worth      whether drafting pays its own time at all (the drafter's pass is not free), with a probe now and then
+//   Length     how many drafts the drafter works out: a shorter block costs less, prose rarely takes more than a few
 //   pick       the drafts of each chat for one pass
 #pragma once
 #include <algorithm>
@@ -140,19 +141,24 @@ private:
 };
 
 // Does the drafter's own pass pay? value: what a drafted pass gave above a plain one, in tokens (kept drafts minus lambda x the
-// extra columns' ms). While its running mean is below lambda x the draft's ms the chat decodes plainly, and drafts again after
-// 2, 4 .. 16 plain passes (text changes: prose, then code).
+// extra columns' ms), as a mean over the last 20 or so. Single passes say little: prose keeps none of three drafts and then five of
+// the next. Only when the mean is clearly below lambda x the draft's ms does the chat decode plainly, for 2, then 4 passes
+// between drafts. Resting costs more than it saves near the break-even, and a text that never keeps a draft loses about 4 %.
+// Several chats in the pass (alone = false): each one's draft holds up all of them, and a resting chat still gets drafts from its
+// last lattice. There the quick rule measured better: about 3 passes, rest below the full cost, for up to 16.
 class Worth {
 public:
+    static constexpr int MEAN = 20, FIRST = 8, REST = 4;
+    static constexpr double CLEARLY = 0.6;
     bool draft() {
         if (wait_ > 0) { --wait_; return false; }
         return true;
     }
-    void seen(double value, double draft_cost) {
-        v_ = n_ == 0 ? value : v_ + (value - v_) * 0.3;
+    void seen(double value, double draft_cost, bool alone = true) {
         ++n_;
-        if (n_ >= 3 && v_ < draft_cost) { back_ = std::min(back_ ? back_ * 2 : 2, 16); wait_ = back_; }
-        else if (v_ >= draft_cost) back_ = 0;
+        v_ += (value - v_) * (alone ? 1.0 / std::min(n_, MEAN) : n_ == 1 ? 1.0 : 0.3);
+        if (v_ >= (alone ? CLEARLY : 1.0) * draft_cost) back_ = 0;
+        else if (n_ >= (alone ? FIRST : 3)) { back_ = std::min(back_ ? back_ * 2 : 2, alone ? REST : 16); wait_ = back_; }
     }
     void reset() { v_ = 0; n_ = 0; wait_ = 0; back_ = 0; }
     double value() const { return v_; }
@@ -160,6 +166,22 @@ public:
 private:
     double v_ = 0.0;
     int n_ = 0, wait_ = 0, back_ = 0;
+};
+
+// How many drafts to ask the drafter for: twice the running mean of what the passes took, and a few to spare. Starts short; a
+// block whose drafts all went in more than doubles the next one, so code is at the whole block after two passes. Odd counts:
+// with the anchor an even number of columns, which is what the kernels take.
+class Length {
+public:
+    static constexpr int LO = 3, HI = 15;
+    int next() const { return std::max(LO, std::min(HI, (int) std::lround(m_ * 2.0) + 3)) | 1; }
+    void seen(int offered, int taken) {
+        m_ += (taken - m_) * 0.25;
+        if (offered > 0 && taken >= offered) m_ = std::max(m_, (double) offered);
+    }
+    void reset() { m_ = 1.0; }
+private:
+    double m_ = 1.0;
 };
 
 // One chat's offer for a pass: nd drafts, P[k] the chance that drafts 0 .. k are all kept (not increasing in k)
