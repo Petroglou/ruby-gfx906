@@ -13,14 +13,14 @@ The model and projector are from [ggml-org](https://huggingface.co/ggml-org/Muse
 This example expects the three GGUFs in `~/models` and exposes the API on loopback. It starts at a 4,096-token context on a card with enough free VRAM.
 
 ```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.5
+docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.6
 docker run --pull=never --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v ~/models:/models:ro \
   -e MODEL=Muse-Glimmer-1.5-30B-Q4_K_M.gguf -e CTX=4096 \
   -e MMPROJ=mmproj-Muse-Glimmer-1.5-30B-BF16.gguf \
   -e 'ARGS=--dflash-file /models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf' \
-  ghcr.io/g0ldd1/ruby-gfx906:2.2.5
+  ghcr.io/g0ldd1/ruby-gfx906:2.2.6
 ```
 
 In a second terminal, send a text request. The default API model ID is the GGUF basename.
@@ -64,7 +64,7 @@ their slot to another one.
   from the other slot's cache on the cards instead. It is off by default, because a copy shows: the reply starts sooner
   and its cache count (`timings.cache_n`, `cache_read_input_tokens`) includes the copied tokens, so a client can find out that another chat starts like its prompt. See
   [Sharing a prompt prefix between slots](#sharing-a-prompt-prefix-between-slots).
-- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card.
+- On two cards, add `-e G9_TSPLIT=0,1` before the image name. These are visible HIP device indices. This splits the model tensors across both cards. The drafter stays on the first card unless you set `G9_GL_TS_LM=1` and `G9_DFL_TS=1`.
 - The selected layout must fit the model, KV cache and working buffers, plus the drafter if enabled. With `CTX` omitted, the server starts from 32,768 tokens and lowers the context to fit available VRAM. An explicit context that exceeds available VRAM produces a fit error.
 - The entrypoint passes `MODEL` as the positional GGUF, `CTX` as `--ctx`, and `MMPROJ` as `--mmproj`. `--dflash-file` takes an explicit container path. DFlash-2 drafts up to 15 tokens per cycle by default. Set `MTP=0` to disable DFlash-2.
 - ATEM renders chat and tool calls. A grammar holds the reply to them: a call names one of the request's tools and gives its required parameters (not checked for a tool with more than 6 of them), `tool_choice: required` ends in a call, and with `response_format` the answer is JSON of the schema. Reasoning stays free text. `response_format` together with tools is a 400.

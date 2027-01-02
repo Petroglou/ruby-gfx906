@@ -9,6 +9,17 @@ from console224_test import fixture
 from plan224_test import model_file
 
 
+def go(p, tab):
+    # On a narrow screen three of the pages are behind "More".
+    link = p.locator('nav a[href="#'+tab+'"]')
+    p.locator('nav').wait_for()
+    if not link.is_visible():
+        p.click('#more')
+        expect(p.locator('#more')).to_have_attribute('aria-expanded','true')
+    link.click()
+    expect(p.locator('#more')).to_have_attribute('aria-expanded','false')
+
+
 def run():
     with fixture() as (srv, calls), sync_playwright() as pw:
         # A short simulated trace makes both lines and gaps visible without spending a
@@ -26,7 +37,7 @@ def run():
         browser = pw.chromium.launch(executable_path=os.getenv("RUBY_BROWSER") or None,
                                      args=["--disable-gpu","--disable-background-networking"])
         for w,h in ((1366,840),(390,844)):
-            p = browser.new_page(viewport={"width":w,"height":h})
+            p = browser.new_page(viewport={"width":w,"height":h}, locale="en-US")  # the console follows the browser's language
             p.set_default_timeout(6500)
             errors = []
             p.on("pageerror", lambda e: errors.append(str(e)))
@@ -53,7 +64,7 @@ def run():
             p.click('[data-act=refresh]')
             expect(p.locator('#model')).to_have_value('qwen3.8-27b')
             for tab in ('Models','Requests','Performance','Playground','Settings','Diagnostics','Overview'):
-                p.click('nav a[href="#'+tab+'"]')
+                go(p,tab)
                 expect(p.locator('header h1')).to_have_text(tab)
                 assert p.evaluate("document.documentElement.scrollWidth<=window.innerWidth"),tab
                 if tab=='Requests':
@@ -63,12 +74,15 @@ def run():
                     p.click('#play .primary')
                     expect(p.locator('#reply')).to_have_text('Simulated reply')
                     p.fill('textarea','follow up')
+                    p.select_option('[name=thinking]','none')
                     with p.expect_request("**/ruby/v1/play") as turn:
                         p.press('textarea','Control+Enter')
                     assert turn.value.post_data_json["messages"] == [
                         {"role":"user","content":"<img src=x>"},
                         {"role":"assistant","content":"Simulated reply"},
                         {"role":"user","content":"follow up"}]
+                    assert turn.value.post_data_json["reasoning_effort"] == "none"
+                    expect(p.locator('#play .primary')).to_have_accessible_name('Send')
                     expect(p.locator('#reply')).to_have_text('Simulated reply (turn 2)')
                     assert not p.locator('#conversation img').count()
                     p.select_option('#chatModel','qwen4-35b')
@@ -94,19 +108,33 @@ def run():
                     assert 'fixture' not in p.locator('#report').inner_text()
             p.click('[data-act=logout]')
             expect(p.locator('#login')).to_be_visible()
+            # The theme button keeps a choice only while it differs from the system's, and never a key.
+            p.fill('[name=key]', 'fixture-user')
+            p.click('#login button')
+            p.click('#theme')
+            assert p.evaluate("document.documentElement.dataset.theme") == 'dark' and p.evaluate("localStorage.theme") == 'dark'
+            assert p.evaluate("getComputedStyle(document.body).backgroundColor") == 'rgb(19, 19, 21)'
+            p.reload()
+            assert p.evaluate("document.documentElement.dataset.theme") == 'dark'
+            p.fill('[name=key]', 'fixture-user')
+            p.click('#login button')
+            expect(p.locator('#theme')).to_have_attribute('aria-label', 'Switch to the light theme')
+            p.click('#theme')
+            assert p.evaluate("document.documentElement.dataset.theme") is None
+            p.click('[data-act=logout]')
             assert p.evaluate("!localStorage.length && !sessionStorage.length")
             src, dst = ("qwen4-35b", "qwen3.8-27b") if w>500 else ("qwen3.8-27b", "qwen4-35b")
             p.fill('[name=key]', 'fixture-user')
             p.fill('[name=admin]', 'fixture-admin')
             p.click('#login button')
-            p.click('nav a[href="#Requests"]')
+            go(p,'Requests')
             p.select_option('#filterModel','qwen4-35b')
             p.select_option('#filterState','queued')
             p.fill('#filterId','abc')
             p.click('#refresh')
             expect(p.locator('#filterId')).to_have_value('abc')
             expect(p.locator('#filterState')).to_have_value('queued')
-            p.click('nav a[href="#Models"]')
+            go(p,'Models')
             model_file(Path(srv.router.mdir) / ('sample-%d.gguf' % w))
             p.click('[data-install-op=discover]')
             local=p.locator('[data-install-form=register]')
@@ -125,7 +153,7 @@ def run():
             assert p.evaluate("document.documentElement.scrollWidth<=window.innerWidth")
             p.click('[data-act=files][data-id="'+src+'"]')
             expect(p.locator('#view')).to_contain_text('missing or unreadable' if w>500 else 'Total on disk')
-            p.click('nav a[href="#Settings"]')
+            go(p,'Settings')
             expect(p.locator('[name=weights_gib]')).to_be_disabled()
             p.select_option('[name=source]','estimate')
             expect(p.locator('[name=weights_gib]')).to_be_enabled()
@@ -142,10 +170,10 @@ def run():
             assert json.loads(Path(srv.router.registry_path).read_bytes())['models']['qwen3.8-27b']['ctx']==8192+w
             assert srv.router.backends['qwen3.8-27b'].entry['ctx']==32768
             assert p.evaluate("document.documentElement.scrollWidth<=window.innerWidth")
-            p.click('nav a[href="#Diagnostics"]')
+            go(p,'Diagnostics')
             p.click('[data-act=doctor]')
             expect(p.locator('#checks')).to_contain_text('No devices were checked')
-            p.click('nav a[href="#Models"]')
+            go(p,'Models')
             p.click('[data-act=switch][data-id="'+src+'"]')
             p.select_option('#confirm [name=target]', dst)
             p.click('#confirm .primary')

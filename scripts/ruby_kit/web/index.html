@@ -2,13 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Ruby console</title>
 <link rel="icon" href="/gem.svg"><link rel="stylesheet" href="/app.css">
 <script defer src="/install.js"></script>
 <script defer src="/profiles.js"></script>
 <script defer src="/playground.js"></script>
 <script defer src="/app.js"></script>
+<script defer src="/lang.js"></script>
 </head>
 <body>
 <section id="connect">
@@ -28,12 +29,14 @@
     <nav aria-label="Main"></nav>
     <div class="account">
       <div id="version"></div>
+      <select id="lang" aria-label="Language"></select>
       <button data-act="logout">Disconnect</button>
     </div>
   </aside>
   <main>
     <header><h1 tabindex="-1"></h1><div class="actions">
       <span id="status" role="status"></span>
+      <button id="theme" data-act="theme"></button>
       <button id="refresh" data-act="refresh" aria-label="Refresh"></button>
     </div></header>
     <div id="notice" role="alert"></div>

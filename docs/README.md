@@ -9,11 +9,11 @@ New here? Start with the [quickstart](quickstart.md). If something doesn't work,
 |---|---|
 | [Quickstart](quickstart.md) | Your first model with Docker or a native build, and the main settings |
 | [Models](models.md) | `ruby pull`, `list`, `add` and `serve`: download models and serve several from one address |
-| [The `ruby` commands](utilities.md) | `catalog`, `inspect`, `configure`, `doctor`, `client`, `bench`, `top`, `transcript`, `profile`, `library`, `compare`, `update` |
+| [The `ruby` commands](utilities.md) | `catalog`, `inspect`, `plan`, `configure`, `doctor`, `client`, `bench`, `top`, `transcript`, `profile`, `library`, `compare`, `update` |
 | [Web console](console.md) | See and control your models in a browser |
 | [Planning](planning.md) | Check your model files, see what fits before you load it, compare settings |
 | [Queue, switching and recovery](router.md) | What `ruby serve` does when it is busy, switches models or a model crashes |
-| [Two GPUs](multi-gpu.md) | Row, tensor and layer split, or a copy on each card |
+| [Several GPUs](multi-gpu.md) | Row and tensor split over two cards, layer split over two to four, or a copy on each card |
 | [All settings](env.md) | Every environment variable worth knowing |
 | [Troubleshooting](troubleshooting.md) · [FAQ](faq.md) | Messages, causes and fixes |
 
@@ -36,6 +36,7 @@ New here? Start with the [quickstart](quickstart.md). If something doesn't work,
 | [Fine-tunes](fine-tunes.md) | Tested ones, and how to try your own |
 | [MTP head files](mtp-head.md) | Faster writing on Qwen |
 | [Plugging in an engine](engine-slot.md) | Run your own engine behind Ruby's server |
+| [Hotrod](../engines/hotrod/README.md) | The faster engine for Qwen4 and Agnes that comes with Ruby, and how to turn it on |
 
 ## Optional API features
 
@@ -56,4 +57,4 @@ Off, or without effect, until you use them.
 
 ## How it works
 
-[How Ruby runs a model](architecture.md) · [Notes on the 27B work](qwen27b-reuse.md) · [Benchmarks](../bench/README.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md)
+[How Ruby runs a model](architecture.md) · [Notes on the 27B work](qwen27b-reuse.md) · [Benchmarks](../bench/README.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md) · [Updating the README](updating-the-readme.md)

@@ -117,7 +117,7 @@ If something is wrong, [`ruby doctor`](utilities.md#doctor) checks the machine, 
 
 ## Settings
 
-Pass these with `-e NAME=value` on `docker run`. [`ruby configure`](utilities.md#configure) can choose the main ones for your cards. [Muse Glimmer](muse-glimmer.md) keeps its KV cache in f16 and has a few settings of its own.
+Pass these with `-e NAME=value` on `docker run`. [`ruby configure`](utilities.md#configure) can choose the main ones for your cards. [Muse Glimmer](muse-glimmer.md) has a few settings of its own. It also takes `KV=q8_0`.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -151,21 +151,21 @@ docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
 
 If your command uses the local name `ruby`, repeat `docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby` first.
 Recreate the container with the same settings. Each release is also tagged by number
-(`ghcr.io/g0ldd1/ruby-gfx906:2.2.5`). Glimmer needs 2.2.2 or later. [`ruby update`](utilities.md#update) can do the swap for you, and undo it.
+(`ghcr.io/g0ldd1/ruby-gfx906:2.2.6`). Glimmer needs 2.2.2 or later. [`ruby update`](utilities.md#update) can do the swap for you, and undo it.
 
 Since 2.2.4 the image holds only what Ruby needs: about 2 GB on disk instead of 9.8 GB. It has no compilers, so build from a clone, not inside it.
 
 Since 2.2.3, faster kernels are on for seven Qwen4 files. If something looks wrong after the update, try `-e G9_FAST=0` before you roll back
 ([what it does](env.md#faster-qwen4-kernels)).
 
-To go back to 2.2.4, pull the earlier image. Run the second command only if you use the local name `ruby`.
+To go back to 2.2.5, pull the earlier image. Run the second command only if you use the local name `ruby`.
 
 ```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.4
-docker tag ghcr.io/g0ldd1/ruby-gfx906:2.2.4 ruby
+docker pull ghcr.io/g0ldd1/ruby-gfx906:2.2.5
+docker tag ghcr.io/g0ldd1/ruby-gfx906:2.2.5 ruby
 ```
 
-Recreate the container using `ghcr.io/g0ldd1/ruby-gfx906:2.2.4` or the updated local name `ruby`. Versions before 2.2.1 have a
+Recreate the container using `ghcr.io/g0ldd1/ruby-gfx906:2.2.5` or the updated local name `ruby`. Versions before 2.2.1 have a
 [media security problem](security-2.2.1.md), so leave `MMPROJ` unset on them. From a clone: `git pull`, then
 `docker build -t ruby .` again. Models and settings stay as they are. Since 2.1.2, `G9_KV_HOST=1` and `G9_PLE_LOCK=1` need
 `--ulimit memlock=-1` on `docker run`.

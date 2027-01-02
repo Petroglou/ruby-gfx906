@@ -14,7 +14,9 @@ from .playground import Turns
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/app.css": ("app.css", "text/css"), "/gem.svg": ("gem.svg", "image/svg+xml"),
           "/install.js": ("install.js", "text/javascript"), "/profiles.js": ("profiles.js", "text/javascript"),
-          "/playground.js": ("playground.js", "text/javascript")}
+          "/playground.js": ("playground.js", "text/javascript"), "/lang.js": ("lang.js", "text/javascript")}
+# One file a language; lang.js fetches only the one in use.
+ASSETS.update({"/lang-%s.js" % code: ("lang-%s.js" % code, "text/javascript") for code in ("fr",)})
 ROOT = Path(__file__).with_name("web")
 
 
@@ -184,10 +186,12 @@ class Console(http.server.BaseHTTPRequestHandler):
     def play(self, body):
         # Only this fixed route on our own listener. No client-supplied destinations or headers.
         ticket = body.pop("ticket", None)
-        allowed = {"model", "messages", "max_tokens", "temperature", "tools", "response_format", "stream"}
+        allowed = {"model", "messages", "max_tokens", "temperature", "tools", "response_format", "stream", "reasoning_effort"}
         if (set(body) - allowed or not isinstance(body.get("model"), str)
                 or body["model"] not in self.server.router.backends or self.server.router.typ(body["model"]) != "chat"):
             return self.fail(400, "invalid_chat", "Select a registered chat model.")
+        if body.get("reasoning_effort", "low") not in ("none", "low", "medium", "high"):
+            return self.fail(400, "invalid_chat", "Thinking is none, low, medium or high.")
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.server.key}
         turns = self.server.router.play_turns
         if ticket is not None:
@@ -233,6 +237,6 @@ def start(router, inference, handler, port, *, read=None, simulated=False):
     srv.admin = handler.models_admin_key if handler.models_admin_enabled else None
     srv.monitor = Monitor(router, **({"read": read} if read else {}))
     srv.source = "simulation" if simulated else "router"
-    srv.version = os.getenv("RUBY_VERSION", "2.2.5")
+    srv.version = os.getenv("RUBY_VERSION", "2.2.6")
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv

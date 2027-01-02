@@ -5,7 +5,7 @@
 | 9B | IQ4_XS | 5.17 GB | 104.5 | 930.6 | 0.000662 |
 | 4B | IQ4_XS | 2.48 GB | 162.5 | 1704.3 | 0.001308 |
 
-One 32 GB MI50 at 150 W, tok/s, plain decode. Sizes exclude the vision projector.
+Ruby 2.2.0, one 32 GB MI50 at 150 W, tok/s, plain decode. Sizes exclude the vision projector. The [README](../../README.md#models) has the 2.2.2 figures, also with an MTP head that isn't published yet.
 
 Use the 9B for the stronger tool result or the 4B for faster plain decode. On the same 286 tool requests,
 9B had 4 failures and 4B had 12. The tested IQ4_XS files have no MTP head.
@@ -23,7 +23,7 @@ docker run --rm -it --name ruby \
   --group-add "$(getent group render | cut -d: -f3)" --security-opt seccomp=unconfined \
   -p 127.0.0.1:8080:8080 -v "$HOME/models/qwen35-9b:/models:ro" \
   -e MODEL=Qwen3.5-9B-IQ4_XS.gguf -e CTX=8192 -e SLOTS=8 -e MTP=0 \
-  ghcr.io/g0ldd1/ruby-gfx906:2.2.5
+  ghcr.io/g0ldd1/ruby-gfx906:2.2.6
 ```
 
 For 4B change the folder and set `MODEL=Qwen3.5-4B-IQ4_XS.gguf`. Neither size needs a separate server per agent.

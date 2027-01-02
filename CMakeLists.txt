@@ -56,8 +56,8 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp src/models/gemma4/gemma4_config.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/base_cache.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
-          src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
-          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip src/models/gemma4/gemma4.hip)
+          src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/inkling-2-mini/ink_dflash2.hip src/models/flint/flint.hip
+          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemotron-cascade3/cascade_mv.hip src/models/nemochonk/nemochonk.hip src/models/gemma4/gemma4.hip src/models/gemma4/gemma4_mv.hip src/models/gemma4/gemma4_wide.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
@@ -97,7 +97,9 @@ set_source_files_properties(${G9_MV_UNITS} PROPERTIES COMPILE_OPTIONS -ffp-contr
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
 set_source_files_properties(src/models/muse-glimmer/gl_w4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/models/nemotron-cascade3/cascade_mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_r19.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/models/gemma4/gemma4_mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_r22.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_qgrid.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 set_source_files_properties(src/kernels/mv_tail4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
@@ -195,6 +197,9 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(g9-adapter-stack-test PRIVATE g9core)
     set_target_properties(g9-adapter-stack-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+    add_executable(g9-repeats-test EXCLUDE_FROM_ALL tests/repeats-test.cpp)
+    target_link_libraries(g9-repeats-test PRIVATE g9core)
+    set_target_properties(g9-repeats-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_executable(g9-fast-test EXCLUDE_FROM_ALL tests/fast-test.cpp)
     target_link_libraries(g9-fast-test PRIVATE vendor::hash)
     target_include_directories(g9-fast-test PRIVATE ${LCPP}/ggml/include)
@@ -217,6 +222,15 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_executable(g9-read-cuts-test EXCLUDE_FROM_ALL tests/read-cuts.cpp)
     target_include_directories(g9-read-cuts-test PRIVATE src/models/muse-glimmer)
     set_target_properties(g9-read-cuts-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+endif()
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests)   # the image is built without that folder
+    add_executable(g9-split-test EXCLUDE_FROM_ALL tests/split-test.cpp)   # CPU only: G9_SPLIT parsing, bounds, choice of cuts (src/core/split_plan.h)
+    target_include_directories(g9-split-test PRIVATE src/core)
+    set_target_properties(g9-split-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only, no model: two-card NemoChonk row split (G9_RSPLIT) config, tensor slicing, fit and split argmax merge
+    add_executable(g9-nemo-rsplit-test EXCLUDE_FROM_ALL tests/test_nemochonk_rsplit.cpp)
+    target_link_libraries(g9-nemo-rsplit-test PRIVATE g9core)
+    set_target_properties(g9-nemo-rsplit-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 # Image identity regression on the device and host checkpoint stores.
 add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)

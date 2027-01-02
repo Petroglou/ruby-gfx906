@@ -353,7 +353,8 @@ static const double px_a_ema = getenv("G9_PNXT_A_EMA") ? atof(getenv("G9_PNXT_A_
 struct PxAStat { long cycles = 0, nod = 0, err = 0, gated = 0, launch = 0, hit = 0, miss = 0, cold = 0, cold_hit = 0; };
 static PxAStat px_a_;
 // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
-// a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
+// a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on. Inkling 2 Mini (one slot) takes its own
+// drafter there (ink_dflash2.h), beside the drafts copied from the context.
 static std::string dflash_path;
 static std::vector<AdapterSpec> adapter_specs;
 // --edit-checkpoint (or G9_EDIT_CHECKPOINT=1), default off: a prompt's prefill also keeps a checkpoint 128 .. 255 tokens before
@@ -1757,7 +1758,7 @@ private:
     // two groups of writers in flight, each with its own drafts (core/pipe_groups.h; Qwen35::pipe_far / pipe_home): while the
     // far card checks one group's drafts, the home card finishes the other's and drafts again for it. A group's settle is the
     // paired pass's (settle, commit_col), so the replies are plain decoding's. Up to G9_PIPE_STEPS / 2 checks a group a call (a
-    // check keeps about two tokens), fewer when a request waits for a slot, a reply has ended (the groups are made anew without
+    // check keeps about two tokens), fewer when a waiting request can have a slot, a reply has ended (the groups are made anew without
     // it) or one nears the end of its context. Both groups are finished before it returns.
     void pipe_mtp(const std::vector<int> & act) {
         Qwen35 & m = *m_;
@@ -1768,13 +1769,12 @@ private:
         pipe_split(act, grp);
         Proposals prop[2];
         PipeRows rows[2];
-        int n[2] = {0, 0};
-        bool stop = false;
+        PipeTurns turns(nmax);
         pipe_groups(
             [&](int g) {   // the group's drafts
-                { std::lock_guard<std::mutex> lk(qm_); stop = stop || !q_.empty(); }
-                for (int s : grp[g]) stop = stop || S_[s].done || !pipe_room(S_[s]);
-                if (stop || n[g]++ >= nmax) return false;
+                bool over = false;
+                for (int s : grp[g]) over = over || S_[s].done || !pipe_room(S_[s]);
+                if (!turns.next(g, over, wanted())) return false;
                 propose_group(grp[g], prop[g], pipe_drafts((int) grp[g].size()));
                 rows[g].lay((int) grp[g].size(), [&](int i) { return prop[g][i].depth; }, [&](int i, int k) { return prop[g][i].drafts[k]; },
                             [&](int i) { return S_[grp[g][i]].y; });
@@ -1866,19 +1866,25 @@ private:
     }
     // layer split, 2 .. 2 bmax_ active slots: two groups in flight (Qwen35::decode_batch_begin / _end): while the home
     // card finishes one group's step the far card starts the other's next one. Up to G9_PIPE_STEPS (16) steps a call, fewer
-    // when a request waits for a slot; both groups are drained before it returns. Per column the arithmetic is
-    // plain_step's. G9_SPLIT_PIPE=0: off (plain_step).
+    // when a waiting request can have a slot; both groups are drained before it returns. Per column the arithmetic is
+    // plain_step's. G9_SPLIT_PIPE=0: off (plain_step). Three and four cards: as many groups as cards (fewer active slots:
+    // a group a slot), up to that many times bmax_ slots.
     bool pipe_step(const std::vector<int> & act) {
         Qwen35 & m = *m_;
         static const bool on = !getenv("G9_SPLIT_PIPE") || atoi(getenv("G9_SPLIT_PIPE")) != 0;
         static const int nmax = getenv("G9_PIPE_STEPS") ? std::max(1, atoi(getenv("G9_PIPE_STEPS"))) : 16;
-        if (!on || !m.split() || act.size() < 2 || act.size() > 2 * (size_t) bmax_) return false;
+        const int NG = (int) std::min<size_t>({(size_t) m.split_cards(), act.size(), (size_t) Qwen35::GMAX});   // groups in flight: two cards, two
+        if (!on || !m.split() || act.size() < 2 || act.size() > NG * (size_t) bmax_) return false;
         make_room(act, nmax);
-        std::vector<int> grp[2];
-        const size_t h = (act.size() + 1) / 2;
-        grp[0].assign(act.begin(), act.begin() + h); grp[1].assign(act.begin() + h, act.end());
-        int K[2] = {1, 1};
-        bool live[2] = {false, false};
+        std::vector<int> grp[Qwen35::GMAX];
+        for (size_t g = 0, at = 0; g < (size_t) NG; ++g) {   // equal groups, the first ones a slot more
+            const size_t h = (act.size() - at + NG - g - 1) / (NG - g);
+            grp[g].assign(act.begin() + at, act.begin() + at + h);
+            at += h;
+        }
+        int K[Qwen35::GMAX] = {1, 1, 1, 1};
+        bool live[Qwen35::GMAX] = {false, false, false, false};
+        auto any = [&] { for (int g = 0; g < NG; ++g) if (live[g]) return true; return false; };
         auto begin = [&](int g) {
             std::vector<int32_t> tk;
             K[g] = 1;
@@ -1886,9 +1892,9 @@ private:
             m.decode_batch_begin(g, grp[g].data(), tk.data(), (int) grp[g].size(), K[g]);
             live[g] = true;
         };
-        begin(0); begin(1);
-        for (int step = 1; live[0] || live[1]; ++step)
-            for (int g = 0; g < 2; ++g) {
+        for (int g = 0; g < NG; ++g) begin(g);
+        for (int step = 1; any(); ++step)
+            for (int g = 0; g < NG; ++g) {
                 if (!live[g]) continue;
                 const int B = (int) grp[g].size();
                 std::vector<int32_t> ki((size_t) B * K[g]);
@@ -1900,8 +1906,7 @@ private:
                 for (int s : grp[g]) if (!S_[s].done) keep.push_back(s);
                 grp[g] = keep;
                 bool more = !grp[g].empty() && step < nmax;
-                if (more) { std::lock_guard<std::mutex> lk(qm_); more = q_.empty(); }
-                if (more) begin(g);
+                if (more && !wanted()) begin(g);
             }
         return true;
     }
@@ -2070,6 +2075,14 @@ private:
         for (int s : act) if (S_[s].job && S_[s].done) finish(s);
     }
 
+    // a waiting request could take a slot now, or as soon as this round ends. With every slot still writing it has to wait whatever
+    // the round does, so that is no reason to cut the round short
+    bool wanted() {
+        std::lock_guard<std::mutex> lk(qm_);
+        if (q_.empty()) return false;
+        for (const Slot & S : S_) if (!S.job || S.done) return true;
+        return false;
+    }
     // waiting requests into idle slots
     void admit() {
         std::lock_guard<std::mutex> lk(qm_);
@@ -2238,11 +2251,16 @@ private:
             return;
         }
         o.share = m_.get(); o.reader = true; o.n_slots = 1; o.prefill_chunk = m_->pchunk();
-        try { rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
+        struct Optional { Optional() { vram_optional = true; } ~Optional() { vram_optional = false; } };   // no room: no reader, not the end of the server
+        try { Optional room; rd_ = std::make_unique<Qwen35>(f_, mc_.qwen, o); }
         catch (const std::exception & e) { fprintf(stderr, "g9-server: prompts are read in turns with decode (no reader beside it: %s)\n", e.what()); rd_.reset(); return; }
         { size_t fr2 = device_free_bytes();
           fprintf(stderr, "g9-server: the reader took %.2f GB of VRAM (%.2f GB left free, gate asked %.2f)\n",
-                  (double) (rd_fr_ > fr2 ? rd_fr_ - fr2 : 0) / 1e9, fr2 / 1e9, need / 1e9); }
+                  (double) (rd_fr_ > fr2 ? rd_fr_ - fr2 : 0) / 1e9, fr2 / 1e9, need / 1e9);
+          if (fr2 < spare + vision_vram) {   // it fits, but the rest would not
+              fprintf(stderr, "g9-server: prompts are read in turns with decode (beside a reader %.2f GB of VRAM would stay free, %.2f GB are needed)\n", fr2 / 1e9, (spare + vision_vram) / 1e9);
+              rd_.reset(); return;
+          } }
         if (rd_->pchunk() != m_->pchunk()) {   // other chunks would be other arithmetic
             fprintf(stderr, "g9-server: prompts are read in turns with decode (the reader's chunk would be %d tokens, not %d)\n", rd_->pchunk(), m_->pchunk());
             rd_.reset(); return;
@@ -2604,7 +2622,7 @@ private:
 
 class InkEngine : public GenEngine {
 public:
-    InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+    InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0, const std::string & dflash = "") : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current; requests run on HTTP threads (card 0 unless set)
         f_.open(path);
@@ -2615,11 +2633,13 @@ public:
         is_.dmax = std::max(0, std::min({7, FlintSpec::envi("G9_INK_SPEC", INK_SPEC_DEFAULT), o.n_ubatch - 1}));
         is_.mn = std::max(2, FlintSpec::envi("G9_INK_SPEC_MIN", 4));
         is_.fixed = FlintSpec::envi("G9_INK_SPEC_FIXED", 0) != 0;
-        static const double ms0[8] = {10.6, 15.0, 17.5, 20.0, 22.5, 25.0, 27.5, 30.0};   // MI50 UD-Q4, first measures
+        static const double ms0[8] = {10.6, 13.8, 16.3, 18.5, 21.5, 24.3, 27.2, 29.2};   // MI50 UD-Q4, first measures
         std::copy(ms0, ms0 + 8, is_.ms);
         if (is_.dmax > 0) o.n_verify = is_.dmax + 1;
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         if (is_.dmax > 0 && !m_->chain_ok()) is_.dmax = 0;   // verify_seq needs the device embedding
+        if (!dflash.empty() && is_.dmax == 0) fprintf(stderr, "g9-server: Inkling: no checks of drafts (G9_INK_SPEC=0): --dflash is not loaded\n");
+        else if (!dflash.empty()) m_->drafter(dflash);
         if (is_.dmax > 0) fprintf(stderr, "g9-server: Inkling: drafts copied from the context, up to %d a step (G9_INK_SPEC=0: off)\n", is_.dmax);
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, ckpt_host_bytes());
         warmup();
@@ -2643,6 +2663,7 @@ public:
         m.decode(w[0]);
         m.logits_to_host(lg.data());
         if (is_.dmax > 0) { m.verify_seq(&w[1], is_.dmax + 1); m.verify_keep(1); }   // a verify's kernels
+        if (m.has_drafter()) { int32_t d[7]; float q[7]; m.draft(w[2], is_.dmax, d, q); }
         G9_CK(hipStreamSynchronize(m.stream()));
         m.reset();
         fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
@@ -2787,15 +2808,25 @@ public:
                     return true;
                 };
                 std::vector<int32_t> ri(8 * 64); std::vector<float> rv(8 * 64);
-                long drafts = 0, kept = 0;
+                long drafts = 0, kept = 0, dfl_drafts = 0, dfl_kept = 0;
+                ip_.begin();
                 int32_t y = max_new > 0 ? smp.sample_topk(tki, tkv, tkK) : 0;
                 is_.begin();
                 for (bool more = max_new > 0; more;) {
                     if (!emit(y)) break;
                     int32_t dr[8], rows[8];
                     cur_.push_back(y);   // the text so far for the lookup (the pending token's cache row comes below)
-                    const int nd = is_.choose(dr, std::min({is_.find(cur_.data(), (int) cur_.size(), dr), max_new - out.n_gen, is_.dmax}));
+                    int nd = is_.choose(dr, std::min({is_.find(cur_.data(), (int) cur_.size(), dr), max_new - out.n_gen, is_.dmax}));
                     cur_.pop_back();
+                    // nothing to copy: the DFlash2 drafter (--dflash)
+                    const int room = std::min(max_new - out.n_gen, is_.dmax);
+                    bool dfl = false;
+                    const auto td = clk::now();
+                    if (nd <= 0 && room > 0 && m.has_drafter() && m.n_past() + 9 < n_ctx_ && ip_.on()) {
+                        float q[8];
+                        const int n = m.draft(y, room, dr, q);
+                        if (n > 0) { dfl = true; nd = ip_.choose(q, n, is_.ms); ip_.drafted(std::chrono::duration<double, std::milli>(clk::now() - td).count()); }
+                    }
                     const auto ta = clk::now();
                     if (nd <= 0) {
                         m.decode(y);
@@ -2803,6 +2834,7 @@ public:
                         fetch();
                         y = smp.sample_topk(tki, tkv, tkK);
                         is_.time(0, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                        if (dfl) ip_.step(1, std::chrono::duration<double, std::milli>(clk::now() - td).count(), is_.ms[0]);
                         continue;
                     }
                     rows[0] = y;
@@ -2822,10 +2854,11 @@ public:
                     }
                     m.verify_keep(j + 1);   // the cache keeps the pending token and the drafts taken
                     cur_.insert(cur_.end(), rows, rows + j + 1);
-                    drafts += nd; kept += j;
-                    is_.seen(nd, j);
+                    if (dfl) { dfl_drafts += nd; dfl_kept += j; ip_.step(j + 1, std::chrono::duration<double, std::milli>(clk::now() - td).count(), is_.ms[0]); }
+                    else { drafts += nd; kept += j; is_.seen(nd, j); }
                     if (more) is_.time(nd, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
                 }
+                if (dfl_drafts > 0) fprintf(stderr, "g9-server: Inkling DFlash2 drafts checked %ld, kept %ld (%.0f %%)\n", dfl_drafts, dfl_kept, 100.0 * dfl_kept / dfl_drafts);
                 if (drafts > 0) fprintf(stderr, "g9-server: Inkling drafts %ld, kept %ld (%.0f %%)\n", drafts, kept, 100.0 * kept / drafts);
             }
             const bool chain = !spec && chain_env && m.chain_ok() && smp.topk_needed() == 1 && !r.grammar && r.logprobs < 0 && r.ink_call < 0;
@@ -2895,6 +2928,7 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Inkling> m_;
     FlintSpec is_;
+    InkPace ip_;                 // the DFlash2 drafter's
     static constexpr int INK_SPEC_DEFAULT = 7;
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
@@ -3708,6 +3742,7 @@ static int ink_card(const std::string & cards_arg) {
     return c[0];
 }
 
+namespace g9 { void launch_vram_default(); }   // launch_vram.cpp
 int clef_main(int argc, char ** argv);
 // What a kept base prompt depends on besides its tokens: the model files, this program, the KV type and every G9_ setting (those
 // of the base prompts themselves aside). Anything else: its files are not used.
@@ -3882,6 +3917,11 @@ static int run(int argc, char ** argv) {
     } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
+    try {   // Qwen4 writes about 6 % faster with its launch arguments in VRAM and kernel code fetched ahead; Cascade-3 slows down. Before the first HIP call
+        GGUFFile ff;
+        ff.open(argv[1]);
+        if (ff.arch() == "qwen4exp") g9::launch_vram_default();
+    } catch (const std::exception &) {}   // said below, with the rest of the checks
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     bool cascade = false;
     bool small_schema_room = false, tool_checkpoint = false, tool_grid = false;
@@ -3898,10 +3938,12 @@ static int run(int argc, char ** argv) {
         arch = mc.arch;
         cascade = Cascade::matches(mc);
         const bool solo = cascade || arch == Arch::NEMOCHONK || arch == Arch::GEMMA4;
-        if (solo) {   // one text sequence on one card (SoloEngine); what cannot run is said before anything loads
+        if (solo) {   // one text sequence (SoloEngine); what cannot run is said before anything loads
             const char * nm = cascade ? "Cascade-3" : arch == Arch::GEMMA4 ? "Gemma 4" : "NemoChonk";
-            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"})
+            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) {
+                if (arch == Arch::NEMOCHONK && strcmp(v, "G9_RSPLIT") == 0) continue;
                 if (const char * x = getenv(v); x && *x && strcmp(x, "0")) throw std::runtime_error(std::string(nm) + " runs on one card with its cache on the card: not with " + v);
+            }
             if (!mmproj.empty() && arch != Arch::GEMMA4) throw std::runtime_error(std::string(nm) + " takes text only: not with --mmproj");
             if (!dflash_path.empty()) throw std::runtime_error(std::string(nm) + " has no DFlash drafter: not with --dflash");
             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
@@ -3933,9 +3975,16 @@ static int run(int argc, char ** argv) {
         {   // an engine written for this file and card goes first, before any HIP call; without one everything below is as ever
             const char * ad = getenv("G9_ADAPTER");
             const bool many = cards_arg.find(',') != std::string::npos;
-            std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
+            std::string not_for = ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
                                   edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
-            for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
+            const auto set = [](const char * v) { const char * e = getenv(v); return e && *e && strcmp(e, "0"); };
+            for (const char * v : {"G9_TSPLIT", "G9_RSPLIT"}) if (not_for.empty() && set(v)) not_for = v;
+            unsigned need = 0;   // what only some plugged-in engines take
+            std::string for_what;
+            const auto needs = [&](bool on, unsigned can, const char * what) { if (on) { need |= can; for_what += (for_what.empty() ? "" : ", ") + std::string(what); } };
+            needs(!mmproj.empty(), g9plug::CAN_IMAGES, "--mmproj");
+            needs(set("G9_SPLIT"), g9plug::CAN_SPLIT, "G9_SPLIT");
+            needs(set("G9_KV_HOST"), g9plug::CAN_HOST_KV, "G9_KV_HOST");
             // The plug-in sees the unmodified GGUF. Only the native engine applies the stack.
             if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
             const GlimmerKvMode gl_kv = arch == Arch::GLIMMER ? glimmer_kv_env(kv_type) : GlimmerKvMode::F16;   // --kv or G9_KV
@@ -3945,7 +3994,7 @@ static int run(int argc, char ** argv) {
             g9plug::Want w;
             w.path = argv[1]; w.file = &ff; w.n_ctx = n_ctx; w.ctx_given = ctx_given; w.slots = n_slots; w.drafts = mtp_d < 0 ? -1 : mtp_d;
             w.mtp_file = mtp_file; w.kv_q8 = kv_type == 1 || gl_kv == GlimmerKvMode::Q8_0; w.hip_in_use = rag.any();
-            engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, n_ctx, mtp_d);
+            engp = plug_engine(w, plug_family(arch, cascade), many || cards_arg.empty() ? 0 : std::stoi(cards_arg), not_for, need, for_what, n_ctx, mtp_d);
             if (engine_check && !engp) { fprintf(stderr, "g9-server: --engine-check: no plugged-in engine to check\n"); return 2; }
         }
         if (!engp) {   // the context Ruby's own engine has room for, and its drafter
@@ -3978,8 +4027,18 @@ static int run(int argc, char ** argv) {
             n_slots = 1;
             if (kv_type) fprintf(stderr, "g9-server: %s: f16 KV cache only (--kv ignored)\n", nm);
             kv_type = 0;
-            ink_dev = ink_card(cards_arg);   // a HIP call: not before a plugged-in engine was asked
-            if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
+            const char * nemo_rs = arch == Arch::NEMOCHONK ? getenv("G9_RSPLIT") : nullptr;
+            if (nemo_rs && *nemo_rs && strcmp(nemo_rs, "0")) {
+                int nd = 0, a = 0, b = 1;
+                G9_CK(hipGetDeviceCount(&nd));
+                parse_nemochonk_rsplit(nemo_rs, nd, a, b);
+                if (!cards_arg.empty()) fprintf(stderr, "g9-server: NemoChonk: --cards is not used with G9_RSPLIT=%s\n", nemo_rs);
+                ink_dev = a;
+                G9_CK(hipSetDevice(ink_dev));
+            } else {
+                ink_dev = ink_card(cards_arg);   // a HIP call: not before a plugged-in engine was asked
+                if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
+            }
             if (cascade) {
                 if (mtp_d > 0 || (!mtp_file.empty() && mtp_file != "none")) fprintf(stderr, "g9-server: Cascade-3: no MTP head: --mtp off\n");
                 mtp_d = 0; mtp_file.clear();
@@ -4020,8 +4079,15 @@ static int run(int argc, char ** argv) {
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
             if (kv_type == 2) { fprintf(stderr, "g9-server: Inkling: f16 or q8_0 KV only (--kv tq4 -> q8_0)\n"); kv_type = 1; }
-            n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0),
+            const int ink_ub = getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch;
+            if (!dflash_path.empty() && n_slots > 1) { fprintf(stderr, "g9-server: Inkling: --dflash with one slot only, not used\n"); dflash_path.clear(); }
+            FitPlan ip = fit_ink(ff, mc.ink, ink_ub, n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_type != 0);
+            if (!dflash_path.empty()) {
+                struct stat sd;
+                if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash2 drafter " + dflash_path);
+                ip.weights += InkDFlash2::vram_bytes((size_t) sd.st_size, ink_ub);
+            }
+            n_ctx = fit_ctx(ip,
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
@@ -4084,7 +4150,7 @@ static int run(int argc, char ** argv) {
         else
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max, n_slots, glimmer_kv_of(kv_type));
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_type != 0, n_slots, ink_dev);
-        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev);
+        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_type != 0, ink_dev, dflash_path);
         else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
         else if (cascade || arch == Arch::NEMOCHONK || arch == Arch::GEMMA4) engp = std::make_unique<SoloEngine>(argv[1], n_ctx, ink_dev, mtp_file, mtp_d, mtp_gap);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_type, n_slots, bmax, cards.empty() ? 0 : cards[0]);
@@ -4105,8 +4171,8 @@ static int run(int argc, char ** argv) {
         }
         try { gvis = std::make_unique<GlimmerImages>(mmproj); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     } else if (!mmproj.empty()) {
-        // Gemma 4: the encoder on the card when there is room (an image takes 0.3 s there, about a minute on the CPU); G9_VISION_GPU says otherwise
-        if (arch == Arch::GEMMA4) setenv("G9_VISION_GPU", "auto", 0);
+        // The encoder on the card when there is room (an image takes 0.3 to 4 s there, up to a minute on the CPU); G9_VISION_GPU says otherwise
+        setenv("G9_VISION_GPU", "auto", 0);
         vis = std::make_unique<Vision>(mmproj, tx);
     }
     // Muse Glimmer's system prompt has "Current date: D.": fixed at start (G9_GL_DATE: another date, "" none), so a cached
@@ -4861,10 +4927,12 @@ static int run(int argc, char ** argv) {
         for (auto & s : cp.additional_stops) g.stop.push_back(s);
         const bool ic = ink_chat;
         const bool empty_parser = !ic && pp->parser.empty();
-        p.parse = [pp, ic, empty_parser, ink_tools](const std::string & text, bool partial) {
+        const size_t think_a = cp.generation_prompt.rfind("<think>"), think_b = cp.generation_prompt.rfind("</think>");
+        const bool closed = !ic && think_b != std::string::npos && (think_a == std::string::npos || think_a < think_b);   // thinking off
+        p.parse = [pp, ic, empty_parser, closed, ink_tools](const std::string & text, bool partial) {
             if (ic) return Text::inkling_parse(text, ink_tools, partial);
-            if (empty_parser) return drop_lone_think_tag(content_only_parse(text, partial, *pp));
-            return drop_lone_think_tag(common_chat_parse(common_chat_input(text), partial, *pp));
+            auto m = drop_lone_think_tag(empty_parser ? content_only_parse(text, partial, *pp) : common_chat_parse(common_chat_input(text), partial, *pp));
+            return closed ? drop_stray_think_end(std::move(m), partial) : m;
         };
         // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter
         if (ink_chat) p.consumed = [ink_tools](const std::string & text) { size_t e; Text::inkling_parse(text, ink_tools, false, &e); return e; };

@@ -47,9 +47,10 @@ tested them. Results from those cards are welcome in
 
 Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card and the rest on the other; replies are
 the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
-The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
+The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B and Muse Glimmer that makes a single chat faster; it is not available
 for Qwen4. On two 32 GB cards, the row split (`-e G9_RSPLIT=0,1`) makes a single Qwen4 chat faster, and `-e G9_CARDS=0,1` puts
-a whole copy on each card for several chats at once. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
+a whole copy on each card for several chats at once. See [multi-gpu.md](multi-gpu.md). More than two cards: the layer
+split takes three or four (`-e G9_SPLIT=2,1,0`); the other modes take two.
 
 ## Can it offload to system RAM?
 
@@ -62,8 +63,8 @@ set `G9_KV_HOST=1` ([context and memory](../models/qwen4-35b-a3b/README.md#conte
 
 ## Which apps work with it?
 
-Any app that speaks the OpenAI chat API. Point it at `http://127.0.0.1:8080/v1`.
-[docs/clients.md](clients.md) has tested settings for Open WebUI, SillyTavern, pi and the OpenAI SDK, and lists the
+Any app that speaks the OpenAI, Ollama, Anthropic or Gemini API. OpenAI apps use `http://127.0.0.1:8080/v1`, most others `http://127.0.0.1:8080`.
+[docs/clients.md](clients.md) has settings for Open WebUI, SillyTavern, pi, Codex, Claude Code, opencode, Gemini CLI and the SDKs, and lists the
 parts of the API that aren't there.
 
 ## Will my fine-tune work?
@@ -72,7 +73,7 @@ Any GGUF of a Qwen3.8-27B or Inkling 2 Mini fine-tune should work, as long as it
 quant types Ruby supports. `g9-info MODEL.gguf` checks both. Fine-tunes measured so far are in
 [fine-tunes](fine-tunes.md), for example Caveling 2 Mini.
 
-Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Qwen3.5 9B and
+Qwen4-35B-A3B needs a 32 GB card or two 16 GB cards; 7 of its UD quants are tested (see its page). [Agnes 3.1 Flash](../models/agnes-3.1-flash/README.md) is the same kind of model with 48 layers. [Qwen3.5 9B and
 4B](../models/qwen3.5/README.md) work too. [Muse Glimmer 1.5 30B](muse-glimmer.md) supports text and still images on one or two cards. [NemoChonk](../models/nemochonk/README.md) and [Nemotron Cascade-3](../models/nemotron-cascade3/README.md) run one text chat on a 32 GB card, and so does [Gemma 4 26B-A4B](../models/gemma4/README.md). [Flint 40B](../models/flint/README.md) and
 [Clef-2](../models/clef-2/README.md) are experimental. Other architectures are not supported.
 
@@ -107,10 +108,10 @@ one reply is being written; several at once use it or batched steps, whichever i
 
 ## How were the numbers measured?
 
-The headline results are rows in [bench/results.csv](../bench/results.csv): the date, the commit, the file, the power cap,
+[bench/results.csv](../bench/results.csv) has the runs up to Ruby 2.1.3, with the date, the commit, the file, the power cap,
 the KLD against llama.cpp, and a llama.cpp baseline on the same file. The 2.2.0 release checks are in [bench/2.2.0.md](../bench/2.2.0.md).
 The README's tables are Ruby 2.2.2 and upstream llama.cpp on the same card and files, measured from 22 to 24 December 2026: 256 tokens written, or a 512-token prompt after a warm-up pass (1,556 tokens on Inkling),
-the middle of three runs. llama.cpp's figure is its best run. The figures marked Ruby 2.2.5 were measured on 1 January 2027: NemoChonk, Nemotron Cascade-3, Muse Glimmer and UD-Q4_K_XL's prompt speed. Gemma 4's are slvragon's.
+the middle of three runs. llama.cpp's figure is its best run. The figures marked Ruby 2.2.5 were measured on 1 January 2027: NemoChonk, Nemotron Cascade-3, Muse Glimmer and UD-Q4_K_XL's prompt speed. Agnes 3.1 Flash was measured on 2 January 2027 with 2.2.6. Gemma 4's figures and Cascade-3's writing speed are MivraDev's.
 [bench/README.md](../bench/README.md) lists the results and the method: an idle GPU, a cool-down, one warm-up run,
 then two measured runs. [CONTRIBUTING.md](../CONTRIBUTING.md) has the full protocol.
 
@@ -124,37 +125,46 @@ llama.cpp, and 139 tok/s without, 2.0×. Ruby 2.2.5 reads prompts at 2,207 tok/s
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 the [README](../README.md#speed-on-the-mi50).
 
-Use llama.cpp for other models, other GPUs, more than two GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B,
+Use llama.cpp for other models, other GPUs, more than four GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Agnes 3.1 Flash, Qwen3.8-27B,
 Qwen3.5 9B and 4B, Muse Glimmer, NemoChonk, Nemotron Cascade-3, Gemma 4 26B-A4B or Inkling 2 Mini on gfx906 cards.
 
 ## How does it compare with other engines?
 
 Ruby writes faster than upstream llama.cpp on the models below, on the same card and GGUF file. llama.cpp reads prompts faster on Inkling 2 Mini IQ3_S
-(a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24)) and about as fast on Nemotron Cascade-3. Figures are from Ruby 2.2.2 unless a row says otherwise. The [README](../README.md#models) has every file. Clef-2 isn't compared. At 150 W:
+(a [known issue](https://github.com/G0ldd1/ruby-gfx906/issues/24)) and about as fast on Nemotron Cascade-3. The [README](../README.md#models) has every file. Clef-2 isn't compared. At 150 W:
 
-| Model | Against | Ruby | Other engine |
-|---|---|--:|--:|
-| NemoChonk Nano 95B-A7B UD-IQ2_XXS | upstream llama.cpp, decode | 67.1 tok/s (79.1 with MTP, Ruby 2.2.5) | 55.1 tok/s |
-| NemoChonk Nano 95B-A7B UD-IQ2_XXS | upstream llama.cpp, prefill 512 | 616 tok/s (Ruby 2.2.5) | 501 tok/s |
-| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, decode | 139 tok/s (257 with MTP) | 69.4 tok/s |
-| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512 | 2,207 tok/s (Ruby 2.2.5) | 1,102 tok/s |
-| Nemotron-Labs-Cascade-3 30B-A3B IQ4_NL | upstream llama.cpp, decode | 129 tok/s (Ruby 2.2.5) | 111 tok/s |
-| Nemotron-Labs-Cascade-3 30B-A3B IQ4_NL | upstream llama.cpp, prefill 512 | 1,039 tok/s (Ruby 2.2.5) | 1,075 tok/s |
-| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, decode | 33.6 tok/s (70.1 with DFlash-2, Ruby 2.2.5) | 24.6 tok/s |
-| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, prefill 512 | 412 tok/s (Ruby 2.2.5) | 273 tok/s |
-| Qwen3.8-27B UD-IQ3_XXS | upstream llama.cpp, decode | 36.7 tok/s (58.8 with MTP) | 18.9 tok/s |
-| Qwen3.8-27B UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode, older run at 190 W | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s |
-| Gemma 4 26B-A4B UD-Q4_K_XL | upstream llama.cpp, decode, measured by slvragon | 119 tok/s (Ruby 2.2.5) | 80.8 tok/s |
-| Gemma 4 26B-A4B UD-Q4_K_XL | upstream llama.cpp, both with the MTP head, measured by slvragon | 216 tok/s (Ruby 2.2.5) | 135 tok/s |
-| Inkling 2 Mini UD-Q4_K_XL | upstream llama.cpp, decode | 92.4 tok/s | 42.2 tok/s |
-| Qwen3.5-9B IQ4_XS | upstream llama.cpp, decode | 104 tok/s | 85.8 tok/s |
+<!-- speeds: engines, from models/speeds.json by scripts/readme.py -->
+| Model | Against | Ruby | Other engine | Ruby version |
+|---|---|--:|--:|--:|
+| NemoChonk Nano 95B-A7B UD-IQ2_XXS | upstream llama.cpp, decode | 67.1 tok/s (79.1 with MTP) | 55.1 tok/s | 2.2.5 |
+| NemoChonk Nano 95B-A7B UD-IQ2_XXS | upstream llama.cpp, prefill 512 | 616 tok/s | 501 tok/s | 2.2.5 |
+| Agnes 3.1 Flash 42B-A4B Q4_K_M | upstream llama.cpp, decode | 114 tok/s (178 with MTP) | 50.5 tok/s | 2.2.6 |
+| Agnes 3.1 Flash 42B-A4B Q4_K_M | upstream llama.cpp, prefill 512 | 1,738 tok/s | 849 tok/s | 2.2.6 |
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, decode | 139 tok/s (257 with MTP) | 69.4 tok/s | 2.2.2 |
+| Qwen4-35B-A3B UD-Q4_K_XL | upstream llama.cpp, prefill 512 | 2,207 tok/s | 1,102 tok/s | 2.2.5 |
+| Nemotron-Labs-Cascade-3 30B-A3B IQ4_NL | upstream llama.cpp, decode, measured by MivraDev | 194 tok/s | 111 tok/s | 2.2.6 |
+| Nemotron-Labs-Cascade-3 30B-A3B IQ4_NL | upstream llama.cpp, prefill 512 | 1,039 tok/s | 1,075 tok/s | 2.2.5 |
+| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, decode | 33.6 tok/s (70.1 with DFlash-2) | 24.6 tok/s | 2.2.5 |
+| Muse Glimmer 1.5 30B Q4_K_M | upstream llama.cpp, prefill 512 | 412 tok/s | 273 tok/s | 2.2.5 |
+| Qwen3.8-27B unsloth UD-IQ3_XXS | upstream llama.cpp, decode | 36.7 tok/s (58.8 with MTP) | 18.9 tok/s | 2.2.2 |
+| Qwen3.8-27B unsloth UD-IQ3_XXS | upstream llama.cpp, prefill 512 | 307 tok/s | 211 tok/s | 2.2.2 |
+| Qwen3.8-27B unsloth UD-IQ3_XXS | llama.cpp-gfx906 (mi50-playground kernels), decode, older run at 190 W | 38.9 tok/s (57.6 with MTP) | 30.3 tok/s | – |
+| Gemma 4 26B-A4B unsloth UD-Q4_K_XL | upstream llama.cpp, decode, measured by MivraDev | 129 tok/s (259 with MTP) | 80.8 tok/s | 2.2.6 |
+| Gemma 4 26B-A4B unsloth UD-Q4_K_XL | upstream llama.cpp, prefill 512, measured by MivraDev | 1,735 tok/s | 1,319 tok/s | 2.2.6 |
+| Gemma 4 26B-A4B unsloth UD-Q4_K_XL | upstream llama.cpp, both with the MTP head, measured by MivraDev | 259 tok/s | 135 tok/s | 2.2.6 |
+| Inkling 2 Mini unsloth UD-Q4_K_XL | upstream llama.cpp, decode | 92.4 tok/s | 42.2 tok/s | 2.2.2 |
+| Inkling 2 Mini unsloth UD-Q4_K_XL | upstream llama.cpp, prefill 1.5K | 642 tok/s | 476 tok/s | 2.2.2 |
+| Qwen3.5-9B IQ4_XS | upstream llama.cpp, decode | 104 tok/s (141 with MTP) | 85.8 tok/s | 2.2.2 |
+| Qwen3.5-9B IQ4_XS | upstream llama.cpp, prefill 512 | 921 tok/s | 844 tok/s | 2.2.2 |
+| Qwen3.5-4B IQ4_XS | upstream llama.cpp, decode | 164 tok/s (210 with MTP) | 115 tok/s | 2.2.2 |
+<!-- speeds: end of engines -->
 
 Apart from Gemma 4, the figures with MTP are against llama.cpp without speculative decoding. Users have measured both with MTP: on two
 Radeon Pro VII, Ruby 114-120 tok/s against llama.cpp's 57-58 ([#22](https://github.com/G0ldd1/ruby-gfx906/issues/22));
 on one MI50 with a GSQ-RCO IQ3_XXS file, Ruby 128.5 against 71.0, but there llama.cpp's prefill was faster
-([#23](https://github.com/G0ldd1/ruby-gfx906/discussions/23)). llama.cpp is also faster on a first image request while Ruby's vision encoder runs on the CPU (its default).
+([#23](https://github.com/G0ldd1/ruby-gfx906/discussions/23)). On the Qwen models a first image is also slower when the card has no room for Ruby's vision encoder, which then runs on the CPU; the log says so.
 
 Not measured yet on the same card and file: Strata, the vLLM forks for gfx906, other llama.cpp builds for gfx906
-(such as iacopPBK's fork and sixvolts' furnace) and reinstinct. Some of them publish Qwen4-35B-A3B figures from their
+(such as iacopPBK's fork) and reinstinct. sixvolts' furnace has been measured on [Gemma 4](../models/gemma4/README.md) only. Some of them publish Qwen4-35B-A3B figures from their
 own setups; until I run them side by side I make no claim either way. If you have numbers from one of them on your card, please post them in
 [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions/2).

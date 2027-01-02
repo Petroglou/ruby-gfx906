@@ -1,7 +1,7 @@
 'use strict';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fmt = (n, digits=0) => Number.isFinite(n) ? n.toLocaleString('en-US',{maximumFractionDigits:digits}) : '—';
+const fmt = (n, digits=0) => Number.isFinite(n) ? n.toLocaleString(typeof lang==='undefined'?'en-US':lang.locale,{maximumFractionDigits:digits}) : '—';
 const icons = {
  Overview:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
  Models:'M12 3 2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5',
@@ -11,18 +11,44 @@ const icons = {
  Settings:'M3 7h4m4 0h10M3 17h10m4 0h4M9 4a3 3 0 1 1 0 6 3 3 0 1 1 0-6m6 10a3 3 0 1 1 0 6 3 3 0 1 1 0-6',
  Diagnostics:'M4 4h16v16H4zM8 9l3 3-3 3m6 0h3',
  refresh:'M20 10A8 8 0 1 0 19 16M20 4v6h-6',
- gpu:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3'
+ gpu:'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
+ more:'M5 12h.01M12 12h.01M19 12h.01',
+ send:'M12 19V5m-6 6 6-6 6 6',
+ sun:'M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8',
+ moon:'M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z'
 };
 const svg = k => '<svg class="icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+icons[k]+'"/></svg>';
 const pages=Object.keys(icons).slice(0,7);
-$('nav').innerHTML=pages.map(p=>'<a href="#'+p+'">'+svg(p)+p+'</a>').join('');
+// On a phone the pages sit in a bar at the bottom: four of them, and "More" for the rest (app.css). On a wide screen the button is hidden.
+$('nav').innerHTML=pages.map(p=>'<a href="#'+p+'">'+svg(p)+p+'</a>').join('')+'<button type="button" id="more" aria-expanded="false">'+svg('more')+'More</button>';
+const fold=open=>{$('nav').classList.toggle('open',open);$('#more').setAttribute('aria-expanded',open)};
+document.addEventListener('click',e=>{if(e.target.closest('#more'))fold(!$('nav').classList.contains('open'));else if(!e.target.closest('nav')||e.target.closest('nav a'))fold(false)});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')fold(false)});
 $('#refresh').innerHTML=svg('refresh');
+// Light or dark follows the system. The button turns it over, and the choice is kept only while it differs from the system's.
+const system=matchMedia('(prefers-color-scheme:dark)');
+function theme(next){
+ const usual=system.matches?'dark':'light';
+ let kept=null;
+ try{
+  if(next===usual)localStorage.removeItem('theme');else if(next)localStorage.setItem('theme',next);
+  kept=localStorage.getItem('theme');
+ }catch{kept=next&&next!==usual?next:null}
+ if(kept!=='dark'&&kept!=='light')kept=null;
+ if(kept)document.documentElement.dataset.theme=kept;else delete document.documentElement.dataset.theme;
+ const now=kept||usual;
+ $('#theme').innerHTML=svg(now==='dark'?'sun':'moon');
+ $('#theme').setAttribute('aria-label','Switch to the '+(now==='dark'?'light':'dark')+' theme');
+ return now;
+}
+theme();system.addEventListener('change',()=>theme());
 const tag = s => '<span class="tag"><i class="dot '+esc(s)+'"></i>'+esc(s)+'</span>';
 const opts = (items, value) => items.map(([k,v])=>'<option value="'+esc(k)+'"'+(k===value?' selected':'')+'>'+esc(v)+'</option>').join('');
 const modelOpts = (value,chat=false) => opts(data.models.filter(m=>!chat||m.type==='chat').map(m=>[m.id,m.id]),value);
 const panel = (title, content, side='') => '<section class="panel"><div class="head"><h2>'+title+'</h2>'+side+'</div>'+content+'</section>';
 const empty = text => '<p class="empty">'+esc(text)+'</p>';
-const table = (labels,rows) => '<div class="scroll"><table><thead><tr>'+labels.map(s=>'<th scope="col">'+s+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(s=>'<td>'+s+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+// Each cell carries its column's name: on a phone a row is shown as a card, and the header row is gone.
+const table = (labels,rows) => '<div class="scroll"><table><thead><tr>'+labels.map(s=>'<th scope="col">'+s+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map((s,i)=>'<td data-label="'+esc(labels[i])+'">'+s+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
 const btn = (action,name,value='')=>'<button type="button" data-act="'+action+'" data-id="'+esc(value)+'">'+name+'</button>';
 const metric = (label,n,unit='')=>'<div class="metric"><span>'+label+'</span><b>'+esc(n)+' <i>'+unit+'</i></b></div>';
 const v= $('#view');
@@ -129,7 +155,7 @@ function hardware(){
  }).join('')||empty('No hardware data.'))+'</div>';
 }
 function speed(m){
- return panel('Speed now','<div class="speeds"><div class="main">'+metric('Generation',fmt(m.decode_tps,1),'tok/s')+graph(m.history,1,'decode')+'</div>'+
+ return panel('Speed of finished requests','<div class="speeds"><div class="main">'+metric('Generation',fmt(m.decode_tps,1),'tok/s')+graph(m.history,1,'decode')+'</div>'+
   '<div>'+metric('Prompt reading',fmt(m.prefill_tps,1),'tok/s')+graph(m.history,2,'prefill')+'</div></div>',
   '<div class="actions"><small>'+fmt(m.inflight)+' in progress</small><select id="model" aria-label="Model shown">'+modelOpts(m.id)+'</select></div>');
 }
@@ -346,6 +372,7 @@ document.addEventListener('click',async e=>{
  try{
   if(act==='refresh'){inspection='';notice('');await refresh(true)}
   if(act==='logout')logout();
+  if(act==='theme')theme(theme()==='dark'?'light':'dark');
   if(act==='files'){
    const stamp=session;
    notice('Checking registered files...');
